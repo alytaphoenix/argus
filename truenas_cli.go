@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -26,35 +27,102 @@ Usage:
   argus truenas ds-create <name> [type]      Create a ZFS dataset (type defaults to FILESYSTEM)
   argus truenas ds-delete <name>             Delete a ZFS dataset by full id
 
+List commands accept --json for machine-readable output.
+Aliases: dataset-list/datasets, dataset-create/ds-create, dataset-delete/ds-delete,
+share-list/nfs-list, share-create/nfs-create, share-delete/nfs-delete.
+
 Configuration: [truenas] url / api_key in config.toml (api_key may live in
-Keychain as argus/truenas_api_key).`
+Keychain as argus/truenas_api_key). Run "argus config" to edit, or set them in
+the TUI under Services → TrueNAS.`
+
+// trueNASAliases maps alternative command names onto the canonical ones, so
+// users can spell dataset-create or share-list instead of ds-create/nfs-list.
+var trueNASAliases = map[string]string{
+	"dataset-list":   "datasets",
+	"dataset-create": "ds-create",
+	"dataset-delete": "ds-delete",
+	"share-list":     "nfs-list",
+	"share-create":   "nfs-create",
+	"share-delete":   "nfs-delete",
+	"ls":             "datasets",
+}
+
+// trueNASSubUsage maps each subcommand to its one-line usage, printed when
+// help is requested anywhere after the subcommand (e.g. `truenas start --help`
+// must never try to start a service literally named "--help").
+var trueNASSubUsage = map[string]string{
+	"status":     "Usage: argus truenas status\n\nShow system info, pools, alerts, datasets, and services.\n",
+	"datasets":   "Usage: argus truenas datasets\n\nList ZFS datasets.\n",
+	"services":   "Usage: argus truenas services\n\nList NAS services and state.\n",
+	"start":      "Usage: argus truenas start <service>\n\nStart a NAS service (nfs, smb, ssh, ...).\n",
+	"stop":       "Usage: argus truenas stop <service>\n\nStop a NAS service.\n",
+	"restart":    "Usage: argus truenas restart <service>\n\nRestart a NAS service.\n",
+	"nfs-list":   "Usage: argus truenas nfs-list\n\nList NFS shares.\n",
+	"nfs-create": "Usage: argus truenas nfs-create <path> <network>\n\nCreate an NFS share for a path (e.g. /mnt/tank/Media 192.168.0.0/24).\n",
+	"nfs-delete": "Usage: argus truenas nfs-delete <id>\n\nDelete an NFS share by id.\n",
+	"ds-create":  "Usage: argus truenas ds-create <name> [type]\n\nCreate a ZFS dataset (type defaults to FILESYSTEM).\n",
+	"ds-delete":  "Usage: argus truenas ds-delete <name>\n\nDelete a ZFS dataset by full id.\n",
+}
 
 func runTrueNASCLI(args []string) {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+	if len(args) == 0 || isHelpArg(args[0]) {
 		fmt.Println(trueNASUsage)
 		return
 	}
 
+	cmd, rest := args[0], args[1:]
+	if canonical, ok := trueNASAliases[cmd]; ok {
+		cmd = canonical
+	}
+	if hasHelpArg(rest) {
+		if u, ok := trueNASSubUsage[cmd]; ok {
+			fmt.Print(u)
+		} else {
+			fmt.Println(trueNASUsage)
+		}
+		return
+	}
+	// List commands accept --json anywhere in their arguments.
+	jsonOut, rest := extractJSONFlag(rest)
+	// Subcommands that take no arguments reject extras instead of silently
+	// ignoring them.
+	switch cmd {
+	case "status", "datasets", "services", "nfs-list":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "truenas %s: unexpected argument %q\n\n%s", cmd, rest[0], trueNASSubUsage[cmd])
+			os.Exit(2)
+		}
+	}
+	// Reject unknown subcommands before touching config or the network, so
+	// usage errors always exit 2 regardless of machine state.
+	if _, ok := trueNASSubUsage[cmd]; !ok {
+		fmt.Fprintf(os.Stderr, "truenas: unknown command %q\n\n%s\n", cmd, trueNASUsage)
+		os.Exit(2)
+	}
+
 	cfg, err := loadConfig()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "config error: %v\n", configErrorHint(err))
 		os.Exit(1)
 	}
 	client := api.NewTrueNASClient(cfg.TrueNAS.URL, cfg.TrueNAS.APIKey, cfg.TrueNAS.Insecure)
 	if client == nil {
-		fmt.Fprintln(os.Stderr, "truenas: not configured — set [truenas] url and api_key in config.toml")
+		fmt.Fprintln(os.Stderr, "truenas: not configured — set [truenas] url and api_key via `argus config`, the TUI (Services → TrueNAS), or config.toml")
 		os.Exit(1)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
-	cmd, rest := args[0], args[1:]
 	switch cmd {
 	case "status":
 		status, err := client.FetchAll(ctx)
 		if err != nil {
 			fail("status", err)
+		}
+		if jsonOut {
+			_ = json.NewEncoder(os.Stdout).Encode(status)
+			return
 		}
 		fmt.Printf("%s  v%s  up %s  ready=%t\n",
 			status.SysInfo.Hostname, status.SysInfo.Version,
@@ -80,6 +148,10 @@ func runTrueNASCLI(args []string) {
 		if err != nil {
 			fail("datasets", err)
 		}
+		if jsonOut {
+			_ = json.NewEncoder(os.Stdout).Encode(ds)
+			return
+		}
 		for _, d := range ds {
 			fmt.Printf("%-40s free=%s\n", d.ID, humanBytes(d.AvailBytes))
 		}
@@ -88,6 +160,10 @@ func runTrueNASCLI(args []string) {
 		svcs, err := client.Services(ctx)
 		if err != nil {
 			fail("services", err)
+		}
+		if jsonOut {
+			_ = json.NewEncoder(os.Stdout).Encode(svcs)
+			return
 		}
 		for _, s := range svcs {
 			fmt.Printf("%-10s %-8s enabled=%t\n", s.Service, s.State, s.Enable)
@@ -116,6 +192,10 @@ func runTrueNASCLI(args []string) {
 		shares, err := client.NFSShares(ctx)
 		if err != nil {
 			fail("nfs-list", err)
+		}
+		if jsonOut {
+			_ = json.NewEncoder(os.Stdout).Encode(shares)
+			return
 		}
 		for _, s := range shares {
 			fmt.Printf("%d  %-40s enabled=%t ro=%t networks=%s security=%s\n",

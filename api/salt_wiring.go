@@ -28,6 +28,7 @@ const WiringStateTemplate = `# services.wiring — managed by argus
 {% set traefik_static   = pillar.get('traefik_static_path', '/etc/traefik/traefik.yml') %}
 {% set static_config    = pillar.get('traefik_static_config', '') %}
 {% set cert_resolver    = pillar.get('stepca_cert_resolver', '') %}
+{% set sso_verify       = pillar.get('sso_verify_url', '') %}
 
 traefik-dirs:
   file.directory:
@@ -51,6 +52,27 @@ traefik-restart:
   cmd.wait:
     - name: docker restart traefik
     - onlyif: docker ps --filter name=traefik --filter status=running -q | grep -q .
+
+{% if sso_verify %}
+# Forward-auth middleware for SSO-protected services. Routers reference it
+# as sso-auth@file (cross-file reference within the file provider).
+sso-middleware:
+  file.managed:
+    - name: {{ traefik_dir }}/sso-auth.yml
+    - makedirs: True
+    - contents: |
+        http:
+          middlewares:
+            sso-auth:
+              forwardAuth:
+                address: "{{ sso_verify }}"
+                trustForwardHeader: true
+                authResponseHeaders:
+                  - Remote-User
+                  - Remote-Groups
+                  - Remote-Name
+                  - Remote-Email
+{% endif %}
 
 {% for name, svc in pillar.get('services', {}).items() %}
 {% set fqdn       = svc.get('fqdn', name) %}
@@ -95,6 +117,10 @@ traefik-restart:
               rule: "Host(` + "`" + `{{ fqdn }}` + "`" + `)"
               entryPoints:
                 - websecure
+{% if svc.get('sso', false) and sso_verify %}
+              middlewares:
+                - sso-auth@file
+{% endif %}
               service: {{ name }}
 {% if svc.get('cert', false) and cert_resolver %}
               tls:

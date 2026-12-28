@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -19,16 +20,19 @@ var (
 	colorBgBase = lipgloss.Color("#1e1e2e") // base background
 	colorBgSel  = lipgloss.Color("#313244") // surface0 - selected row
 
-	styleTitle    = lipgloss.NewStyle().Bold(true).Foreground(colorPink)
-	styleDim      = lipgloss.NewStyle().Foreground(colorGray)
-	styleBold     = lipgloss.NewStyle().Bold(true).Foreground(colorWhite)
-	styleHelp     = lipgloss.NewStyle().Foreground(colorGray)
-	styleError    = lipgloss.NewStyle().Foreground(colorRed).Bold(true)
-	styleSelected = lipgloss.NewStyle().Background(colorBgSel).Foreground(colorWhite)
-	styleRunning  = lipgloss.NewStyle().Foreground(colorGreen)
-	styleStopped  = lipgloss.NewStyle().Foreground(colorRed)
-	stylePaused   = lipgloss.NewStyle().Foreground(colorYellow)
-	styleCyan     = lipgloss.NewStyle().Foreground(colorPurple) // used for focused fields
+	styleTitle       = lipgloss.NewStyle().Bold(true).Foreground(colorPink)
+	styleDim         = lipgloss.NewStyle().Foreground(colorGray)
+	styleBold        = lipgloss.NewStyle().Bold(true).Foreground(colorWhite)
+	styleText        = lipgloss.NewStyle().Foreground(colorWhite)
+	styleHelp        = lipgloss.NewStyle().Foreground(colorGray)
+	styleError       = lipgloss.NewStyle().Foreground(colorRed).Bold(true)
+	styleSelected    = lipgloss.NewStyle().Background(colorBgSel).Foreground(colorWhite)
+	styleRunning     = lipgloss.NewStyle().Foreground(colorGreen)
+	styleStopped     = lipgloss.NewStyle().Foreground(colorRed)
+	stylePaused      = lipgloss.NewStyle().Foreground(colorYellow)
+	styleRunningBold = lipgloss.NewStyle().Foreground(colorGreen).Bold(true)
+	stylePausedBold  = lipgloss.NewStyle().Foreground(colorYellow).Bold(true)
+	styleCyan        = lipgloss.NewStyle().Foreground(colorPurple) // used for focused fields
 
 	styleTabActive   = lipgloss.NewStyle().Bold(true).Foreground(colorPink)
 	styleTabInactive = lipgloss.NewStyle().Foreground(colorGray)
@@ -187,4 +191,75 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return string([]rune(s)[:n-1]) + "…"
+}
+
+// ── Shared screen kit ────────────────────────────────────────────────────────
+// Every screen renders its inner tab bar, loading spinner, and confirmation
+// prompts through these helpers so they stay visually identical and behave
+// consistently. Screens should not hand-roll their own copies.
+
+// renderTabs renders a horizontal inner-tab bar: the active tab is marked
+// with ▸ and highlighted, tabs are separated by │, and a switch hint is
+// appended. labels is the screen's tab label slice; active is the index of
+// the current tab.
+// renderHeader renders the standard in-app breadcrumb header:
+//
+//	⚡ argus › segment › segment
+//
+// The app name renders as the pink title; each segment is bold and joined
+// with a dim " › " separator. Screens inside the main app frame use this so
+// every drill-down shows the same path shape.
+// writeRow appends one cursor-list row to b, highlighting it when selected.
+// Every screen's View renders its list rows through this so selection
+// styling stays identical everywhere.
+func writeRow(b *strings.Builder, line string, selected bool) {
+	if selected {
+		b.WriteString(styleSelected.Render(line) + "\n")
+	} else {
+		b.WriteString(line + "\n")
+	}
+}
+
+func renderHeader(segments ...string) string {
+	var b strings.Builder
+	b.WriteString(styleTitle.Render("⚡ argus"))
+	for _, s := range segments {
+		b.WriteString(styleDim.Render(" › "))
+		b.WriteString(styleBold.Render(s))
+	}
+	return b.String()
+}
+
+func renderTabs(labels []string, active int) string {
+	var parts []string
+	for i, label := range labels {
+		l := " " + label + " "
+		if i == active {
+			parts = append(parts, styleTabActive.Render("▸"+l))
+		} else {
+			parts = append(parts, styleTabInactive.Render(" "+l))
+		}
+	}
+	return strings.Join(parts, styleDim.Render("│")) + styleDim.Render("  ←/→ switch")
+}
+
+// newSpinner returns the standard loading spinner shared by every screen.
+func newSpinner() spinner.Model {
+	sp := spinner.New()
+	sp.Spinner = spinner.Dot
+	return sp
+}
+
+// renderConfirmPrompt renders a confirmation prompt line with the uniform
+// [y/N] label (see confirm.go: only y/Y confirms, enter cancels).
+func renderConfirmPrompt(prompt string) string {
+	return styleError.Render("  " + prompt + " " + confirmLabel)
+}
+
+// renderNotConfigured renders the standard empty state for an integration
+// that has no configuration yet. Every screen uses this so the "how do I
+// set this up" answer is consistent app-wide.
+func renderNotConfigured(what, hint string) string {
+	return styleDim.Render("  "+what+" not configured.") + "\n" +
+		styleDim.Render("  "+hint) + "\n"
 }

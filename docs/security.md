@@ -11,8 +11,8 @@ supported-version policy.
 
 | Location | Contents | Protection |
 | --- | --- | --- |
-| OS keychain | Proxmox/Salt/Nomad/Wazuh/CrowdSec/Matchbox/Technitium/Prometheus/TrueNAS/Plex/HA/Loki/Hermes secrets, per-node SSH passwords | OS keychain ACLs |
-| `~/.config/argus/config.toml` or `/etc/argus/config.toml` | URLs, usernames, non-keychain fallback secrets, Servarr API keys, token secret if `--token` was used | `0600` |
+| OS keychain | Proxmox/Salt/Nomad/Wazuh/CrowdSec/Matchbox/Technitium/Prometheus/TrueNAS/Plex/HA/Loki/Hermes secrets, all nine Servarr API keys, per-node SSH passwords | OS keychain ACLs |
+| `~/.config/argus/config.toml` or `/etc/argus/config.toml` | URLs, usernames, non-keychain fallback secrets (a Keychain entry always wins over a config-file value), token secret if `--token` was used | `0600` |
 | SQLite database | Profiles, cloud-init passwords/SSH keys, provisioning metadata, cached service data | database and directory are `0700`/`0600` |
 | Salt master (`/etc/argus/technitium.token`) | Technitium API token used by `services.wiring` | written `0600`, root-only |
 | Salt master (`/srv/pillar/argus_services.sls`) | Traefik static config, DNS metadata, service targets | written `0600`; contains no tokens |
@@ -109,6 +109,22 @@ The interactive SSH action:
 
 Prefer SSH keys and an agent over password auth. Per-node passwords are stored
 in the keychain.
+
+### Distributing the argus SSH key
+
+argus manages an Ed25519 keypair at `~/.ssh/argus_ed25519` (generated on the
+Keys screen; also handed to Proxmox cloud-init). The Salt tab's **`D`** key
+pushes the public key to every online minion's `~/.ssh/authorized_keys`
+(confirmed with `y`, idempotent — re-running never duplicates the line) for
+the configured SSH user (`[globals] ssh_user`, default `root`). The remote
+command validates the account with `getent`, enforces `0700`/`0600`
+permissions, and corrects ownership.
+
+Rotation: regenerate the keypair on the Keys screen, press `D` again to
+install the new public key, then remove the old line from
+`authorized_keys` on each node (the sshkey package ships a
+`RemoveAuthorizedKeyCommand` for tooling; the TUI does not remove keys
+automatically, so a mistyped rotation cannot lock you out silently).
 
 ## Terminal output
 

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/alytaphoenix/argus/config"
 )
@@ -158,5 +159,99 @@ func TestDeleteKey(t *testing.T) {
 
 	if err := c.DeleteKey(context.Background(), "web01"); err != nil {
 		t.Fatalf("DeleteKey: %v", err)
+	}
+}
+
+// TestNewSaltClientLazyLogin locks in the resilient-client behavior:
+// construction never fails because salt-api is down; authentication happens
+// on first use, and Check() surfaces connectivity/credential problems.
+func TestNewSaltClientLazyLogin(t *testing.T) {
+	// Unreachable URL: construction must succeed (lazy login).
+	c, err := NewSaltClient(config.SaltConfig{URL: "http://127.0.0.1:1", Username: "u", Password: "p"})
+	if err != nil {
+		t.Fatalf("construction with unreachable URL failed: %v", err)
+	}
+	if c.URL() != "http://127.0.0.1:1" {
+		t.Errorf("URL() = %q", c.URL())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := c.Check(ctx); err == nil {
+		t.Error("Check against unreachable URL should fail")
+	}
+
+	// Empty URL is the only construction error.
+	if _, err := NewSaltClient(config.SaltConfig{}); err == nil {
+		t.Error("empty URL should fail construction")
+	}
+}
+
+// TestSaltClientCheckLogsInOnFirstUse verifies lazy authentication against a
+// live server: no /login call at construction, exactly one on Check.
+func TestSaltClientCheckLogsInOnFirstUse(t *testing.T) {
+	logins := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/login", func(w http.ResponseWriter, _ *http.Request) {
+		logins++
+		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+			"return": []map[string]any{{"token": "tok", "expire": 9999999999.0}},
+		})
+	})
+	mux.HandleFunc("/minions", func(w http.ResponseWriter, _ *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+			"return": []map[string]any{{"m1": map[string]any{"osfullname": "Debian"}}},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c, err := NewSaltClient(config.SaltConfig{URL: srv.URL, Username: "u", Password: "p"})
+	if err != nil {
+		t.Fatalf("NewSaltClient: %v", err)
+	}
+	if logins != 0 {
+		t.Fatalf("construction logged in %d times, want 0 (lazy)", logins)
+	}
+	if err := c.Check(context.Background()); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if logins != 1 {
+		t.Errorf("Check triggered %d logins, want 1", logins)
+	}
+	// Token is cached: a second Check must not re-login.
+	if err := c.Check(context.Background()); err != nil {
+		t.Fatalf("second Check: %v", err)
+	}
+	if logins != 1 {
+		t.Errorf("second Check re-logged in (total %d), want cached token", logins)
+	}
+}
+
+// TestTechnitiumPingReachableOnAuthError locks in the fix for the probe
+// misclassifying a live server as down: Technitium answers bad credentials
+// with HTTP 200 + an error payload, which must still count as reachable.
+func TestTechnitiumPingReachableOnAuthError(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/user/login", func(w http.ResponseWriter, _ *http.Request) {
+		// Exactly what real Technitium returns for bad credentials.
+		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+			"status":       "error",
+			"errorMessage": "Invalid username or password for user: check",
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	client := NewTechnitiumClient(config.TechnitiumConfig{URL: srv.URL, Token: "tok"})
+	if err := client.Ping(context.Background()); err != nil {
+		t.Errorf("Ping against live server with auth-error payload = %v, want nil (reachable)", err)
+	}
+
+	// A genuinely down server must still fail.
+	dead := NewTechnitiumClient(config.TechnitiumConfig{URL: "http://127.0.0.1:1", Token: "tok"})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := dead.Ping(ctx); err == nil {
+		t.Error("Ping against a dead server should fail")
 	}
 }

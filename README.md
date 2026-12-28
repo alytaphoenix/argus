@@ -17,16 +17,21 @@ integrations except Proxmox are optional.
 > Proxmox Server Solutions GmbH.
 
 ```text
-▸ Proxmox │  Orch │  Profiles │  Metrics │  Services │  PXE │  Security │  Maintenance
-  Plex │  Runbooks │  Alerts │  Lifecycle │  Settings │  Keys        tab/shift+tab  H help
-──────────────────────────────────────────────────────────────────────────────────────
-⚡ argus  proxmox homelab
+▸ Proxmox │ Salt │ Orch │ Platform │ Nomad │ Profiles │ Metrics │ Services │ PXE │ Security │
+ Maintenance │ Plex │ Runbooks │ Alerts │ Lifecycle │ Settings │ Keys   tab/shift+tab · ctrl+p jump · H help
+────────────────────────────────────────────────────────────────────────────────────────────────────
+⚡ argus › proxmox homelab
 
-  NODE       STATUS    CPU                  MEMORY                    UPTIME
-  proxmox    ● online  ░░░░░░░░░░░░   0.2%  ███████░░░░░ 20.4GiB/31.1GiB  80d 17h
+  NODE                STATUS    CPU                  MEMORY                    CPU 24H        UPTIME
+  ────────────────────────────────────────────────────────────────────────────────────────────────
+  proxmox             ● online  ░░░░░░░░░░░░   0.2%  ███████░░░░░ 20.4GiB/31.1GiB  ▁▂▃▅▂▇   80d 17h
 
   ↑/k up  ↓/j down  enter open  p profiles  ? keys  R refresh  q quit
 ```
+
+All 17 sections stay visible at all times — unconfigured integrations render
+dimmed instead of disappearing, so tab positions never shift. `ctrl+p` opens
+the command palette to jump straight to any screen.
 
 ## Features
 
@@ -90,9 +95,10 @@ make test
 ### First run
 
 With no working Proxmox config, `argus` shows a setup screen, tests the
-connection, writes a minimal config, and stores the password in the keychain.
-On success it opens **Orch → Bootstrap** so the rest of the homelab can be
-walked through in the same sitting.
+connection, writes a minimal config, and stores the secret in the keychain.
+Both auth modes are supported — API token (default) or username/password
+(`ctrl+a` switches). On success it opens **Orch → Bootstrap** so the rest of
+the homelab can be walked through in the same sitting.
 
 ```bash
 argus config       # interactive config editor
@@ -107,6 +113,8 @@ argus --version
 - [Bootstrap and formulas](docs/bootstrap.md) — platform bootstrap, Salt runtime,
   opinionated formula registry.
 - [Configuration](docs/configuration.md) — auth, secrets, env vars, sections.
+- [Keybindings](docs/KEYBINDINGS.md) — every screen's keys, generated from the
+  code (`go generate ./ui`).
 - [TrueNAS](docs/truenas.md) — the two API generations and the `argus truenas`
   CLI reference.
 - [Deployment](docs/deployment.md) — workstation, Proxmox host, systemd,

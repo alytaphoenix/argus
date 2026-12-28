@@ -1392,9 +1392,33 @@ func servarrNames(m map[string]*api.ServarrClient) string {
 
 // ── Main ─────────────────────────────────────────────────────────────────────
 
+const mcpUsage = `argus-mcp-server exposes argus operations as MCP tools over stdio.
+
+Usage:
+  argus-mcp-server            start the MCP stdio server
+  argus-mcp-server --help     show this help
+  argus-mcp-server --version  print the version
+
+Configure it in Claude with:
+  claude mcp add argus -- /path/to/argus-mcp-server`
+
 func main() {
 	log.SetOutput(os.Stderr)
 	log.SetPrefix("[argus-mcp] ")
+
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "-h", "--help", "help":
+			fmt.Println(mcpUsage)
+			return
+		case "-v", "--version", "version":
+			fmt.Println("argus-mcp-server " + version)
+			return
+		default:
+			fmt.Fprintf(os.Stderr, "argus-mcp-server: unknown argument %q\n\n%s\n", os.Args[1], mcpUsage)
+			os.Exit(2)
+		}
+	}
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -1554,10 +1578,13 @@ func overlayKeyring(cfg *config.Config) {
 	gkr.Overlay(&cfg.Matchbox.Token, gkr.KeyMatchboxToken)
 	gkr.Overlay(&cfg.Technitium.Token, gkr.KeyTechnitiumToken)
 	gkr.Overlay(&cfg.Prometheus.Token, gkr.KeyPrometheusToken)
+	gkr.Overlay(&cfg.Claude.APIKey, gkr.KeyAnthropicAPIKey)
 	gkr.Overlay(&cfg.TrueNAS.APIKey, gkr.KeyTrueNASAPIKey)
 	gkr.Overlay(&cfg.Plex.Token, gkr.KeyPlexToken)
 	gkr.Overlay(&cfg.HomeAssistant.Token, gkr.KeyHAToken)
 	gkr.Overlay(&cfg.Loki.Token, gkr.KeyLokiToken)
+	gkr.Overlay(&cfg.Hermes.APIKey, gkr.KeyHermesAPIKey)
+	gkr.OverlayServarr(cfg)
 }
 
 func buildServarrClients(cfg *config.Config) map[string]*api.ServarrClient {
@@ -1575,5 +1602,6 @@ func buildServarrClients(cfg *config.Config) map[string]*api.ServarrClient {
 	add("bazarr", cfg.Servarr.Bazarr)
 	add("overseerr", cfg.Servarr.Overseerr)
 	add("tautulli", cfg.Servarr.Tautulli)
+	add("whisparr", cfg.Servarr.Whisparr)
 	return out
 }

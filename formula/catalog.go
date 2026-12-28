@@ -155,6 +155,72 @@ func catalog() []Formula {
 			Docs: "Runs traefik:v3 with :80/:443. The docker socket is mounted read-only; this is still a privileged interface.",
 		},
 		{
+			ID:          "cloudflared",
+			Name:        "Cloudflare Tunnel (cloudflared)",
+			Description: "Outbound-only tunnel that publishes selected argus services on public hostnames.",
+			Category:    "Network",
+			Version:     "1.0.0",
+			Kind:        KindBuiltin,
+			Priority:    45,
+			DependsOn:   []string{"docker"},
+			Target:      "any",
+			Provides:    []string{"tunnel"},
+			States:      []string{"argus.cloudflared"},
+			Files: map[string]string{
+				"init.sls":     cloudflaredSLS,
+				"compose.yaml": cloudflaredCompose,
+			},
+			Docs: "Runs cloudflare/cloudflared with the tunnel config argus writes to /etc/cloudflared/config.yml. " +
+				"Create the tunnel and credentials.json in the Cloudflare dashboard first, then set [tunnel] in argus. " +
+				"Mark services for public exposure with `t` on the Services screen and press `W` to publish ingress rules.",
+		},
+		{
+			ID:          "authelia",
+			Name:        "Authelia (SSO)",
+			Description: "Single sign-on portal with forward-auth for Traefik-protected services.",
+			Category:    "Network",
+			Version:     "1.0.0",
+			Kind:        KindBuiltin,
+			Priority:    46,
+			DependsOn:   []string{"docker", "traefik"},
+			Target:      "any",
+			Provides:    []string{"sso", "auth"},
+			States:      []string{"argus.authelia"},
+			Health:      &Health{TCP: "127.0.0.1:9091", Path: "/api/health"},
+			Files: map[string]string{
+				"init.sls":           autheliaSLS,
+				"compose.yaml":       autheliaCompose,
+				"configuration.yml":  autheliaConfig,
+				"users_database.yml": autheliaUsers,
+			},
+			Docs: "Runs authelia + redis with auto-generated secrets in /etc/authelia/secrets.env. " +
+				"After installing: set AUTHELIA_SESSION_DOMAIN in that file to your cookie domain, add users to " +
+				"/etc/authelia/users_database.yml (hash passwords with `docker exec authelia authelia crypto hash generate argon2`), " +
+				"then set [sso] url/portal in argus and flag services with `s` on the Services screen. Press `W` to wire forward-auth.",
+		},
+		{
+			ID:          "stepca",
+			Name:        "step-ca (private CA)",
+			Description: "Private certificate authority with an ACME provisioner for automatic service certificates.",
+			Category:    "Network",
+			Version:     "1.0.0",
+			Kind:        KindBuiltin,
+			Priority:    35,
+			DependsOn:   []string{"docker"},
+			Target:      "any",
+			Provides:    []string{"certs", "ca", "step-ca"},
+			States:      []string{"argus.stepca"},
+			Health:      &Health{TCP: "127.0.0.1:9000", Path: "/health"},
+			Files: map[string]string{
+				"init.sls":     stepcaSLS,
+				"compose.yaml": stepcaCompose,
+			},
+			Docs: "Runs smallstep/step-ca with an ACME provisioner on :9000; the container self-initializes on first " +
+				"start (password auto-generated into /etc/stepca/secrets/password). After installing: trust " +
+				"/etc/stepca/certs/root_ca.crt in the Traefik container, then set [stepca] url=https://<host>:9000 " +
+				"and acme_provisioner=acme in argus and press `W` — services get automatic certificates.",
+		},
+		{
 			ID:          "truenas",
 			Name:        "TrueNAS",
 			Description: "Existing TrueNAS storage appliance, wired into argus services.",
@@ -421,4 +487,216 @@ providers:
   file:
     directory: /etc/traefik/dynamic
     watch: true
+`
+
+const cloudflaredSLS = `# Managed by argus — Cloudflare Tunnel connector.
+# Requires /etc/cloudflared/credentials.json (from the Cloudflare dashboard)
+# and /etc/cloudflared/config.yml (written by argus service wiring).
+include:
+  - argus.docker
+
+/etc/cloudflared:
+  file.directory:
+    - makedirs: True
+
+argus-cloudflared-compose:
+  file.managed:
+    - name: /opt/argus/cloudflared/compose.yaml
+    - source: salt://argus/cloudflared/compose.yaml
+    - makedirs: True
+
+argus-cloudflared-up:
+  cmd.run:
+    - name: docker compose -f /opt/argus/cloudflared/compose.yaml up -d
+    - require:
+      - file: argus-cloudflared-compose
+`
+
+const cloudflaredCompose = `services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: cloudflared
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --config /etc/cloudflared/config.yml run
+    volumes:
+      - /etc/cloudflared:/etc/cloudflared:ro
+`
+
+const autheliaSLS = `# Managed by argus — Authelia SSO portal + redis.
+# Secrets are generated once on the node into /etc/authelia/secrets.env.
+# Set AUTHELIA_SESSION_DOMAIN there to your cookie domain (e.g. example.com),
+# and add users to /etc/authelia/users_database.yml.
+include:
+  - argus.docker
+
+/etc/authelia:
+  file.directory:
+    - makedirs: True
+
+argus-authelia-secrets:
+  cmd.run:
+    - name: |
+        if [ ! -f /etc/authelia/secrets.env ]; then
+          echo "AUTHELIA_JWT_SECRET=$(openssl rand -hex 32)" > /etc/authelia/secrets.env
+          echo "AUTHELIA_SESSION_SECRET=$(openssl rand -hex 32)" >> /etc/authelia/secrets.env
+          echo "AUTHELIA_STORAGE_ENCRYPTION_KEY=$(openssl rand -hex 32)" >> /etc/authelia/secrets.env
+          echo "AUTHELIA_SESSION_DOMAIN={{ pillar.get('argus_sso_domain', 'localhost') }}" >> /etc/authelia/secrets.env
+          chmod 600 /etc/authelia/secrets.env
+        fi
+    - unless: test -f /etc/authelia/secrets.env
+
+argus-authelia-config:
+  file.managed:
+    - name: /etc/authelia/configuration.yml
+    - source: salt://argus/authelia/configuration.yml
+    - makedirs: True
+    - replace: False
+
+argus-authelia-users:
+  file.managed:
+    - name: /etc/authelia/users_database.yml
+    - source: salt://argus/authelia/users_database.yml
+    - makedirs: True
+    - replace: False
+
+argus-authelia-compose:
+  file.managed:
+    - name: /opt/argus/authelia/compose.yaml
+    - source: salt://argus/authelia/compose.yaml
+    - makedirs: True
+
+argus-authelia-up:
+  cmd.run:
+    - name: docker compose -f /opt/argus/authelia/compose.yaml up -d
+    - require:
+      - file: argus-authelia-compose
+      - cmd: argus-authelia-secrets
+`
+
+const autheliaCompose = `services:
+  redis:
+    image: redis:alpine
+    container_name: authelia-redis
+    restart: unless-stopped
+    volumes:
+      - /etc/authelia/redis:/data
+
+  authelia:
+    image: authelia/authelia:latest
+    container_name: authelia
+    restart: unless-stopped
+    env_file:
+      - /etc/authelia/secrets.env
+    volumes:
+      - /etc/authelia:/config
+    ports:
+      - "9091:9091"
+    depends_on:
+      - redis
+`
+
+// Authelia reads secrets and the session domain from environment variables
+// (AUTHELIA_JWT_SECRET, AUTHELIA_SESSION_SECRET, AUTHELIA_STORAGE_ENCRYPTION_KEY,
+// AUTHELIA_SESSION_DOMAIN) provided by /etc/authelia/secrets.env.
+const autheliaConfig = `# Managed by argus — Authelia configuration.
+# Secrets come from environment variables (see /etc/authelia/secrets.env).
+theme: auto
+server:
+  host: 0.0.0.0
+  port: 9091
+log:
+  level: info
+session:
+  name: authelia_session
+  same_site: lax
+  expiration: 1h
+  inactivity: 5m
+  remember_me_duration: 1M
+  redis:
+    host: redis
+    port: 6379
+storage:
+  local:
+    path: /config/db.sqlite3
+authentication_backend:
+  file:
+    path: /config/users_database.yml
+access_control:
+  # MVP default: any logged-in user may access SSO-flagged services.
+  # Refine with rules per domain as needed.
+  default_policy: one_factor
+notifier:
+  filesystem:
+    filename: /config/notification.txt
+`
+
+const autheliaUsers = `# Managed by argus — Authelia file-based user database.
+# Add users below; generate password hashes on the node with:
+#   docker exec authelia authelia crypto hash generate argon2
+# Example:
+# users:
+#   alice:
+#     displayname: Alice
+#     email: alice@example.com
+#     password: "$argon2id$v=19$m=65536,t=3,p=4$..."
+#     groups:
+#       - admins
+users: {}
+`
+
+const stepcaSLS = `# Managed by argus — step-ca private CA with ACME provisioner.
+# The smallstep/step-ca entrypoint self-initializes the CA on first start
+# (empty /home/step volume) using the DOCKER_STEPCA_INIT_* environment.
+# Override the CA name / DNS names with the argus_ca_name / argus_ca_dns_names
+# pillars, or edit /opt/argus/stepca/.env and re-run compose up -d.
+include:
+  - argus.docker
+
+/etc/stepca/secrets:
+  file.directory:
+    - makedirs: True
+    - mode: 700
+
+argus-stepca-password:
+  cmd.run:
+    - name: openssl rand -hex 32 > /etc/stepca/secrets/password && chmod 600 /etc/stepca/secrets/password
+    - unless: test -f /etc/stepca/secrets/password
+
+argus-stepca-env:
+  file.managed:
+    - name: /opt/argus/stepca/.env
+    - makedirs: True
+    - contents: |
+        STEPCA_INIT_NAME={{ pillar.get('argus_ca_name', 'Argus Homelab CA') }}
+        STEPCA_DNS_NAMES={{ pillar.get('argus_ca_dns_names', 'localhost') }}
+
+argus-stepca-compose:
+  file.managed:
+    - name: /opt/argus/stepca/compose.yaml
+    - source: salt://argus/stepca/compose.yaml
+    - makedirs: True
+
+argus-stepca-up:
+  cmd.run:
+    - name: docker compose -f /opt/argus/stepca/compose.yaml up -d
+    - require:
+      - file: argus-stepca-compose
+      - file: argus-stepca-env
+      - cmd: argus-stepca-password
+`
+
+const stepcaCompose = `services:
+  step-ca:
+    image: smallstep/step-ca:latest
+    container_name: step-ca
+    restart: unless-stopped
+    environment:
+      - DOCKER_STEPCA_INIT_NAME=${STEPCA_INIT_NAME:-Argus Homelab CA}
+      - DOCKER_STEPCA_INIT_DNS_NAMES=${STEPCA_DNS_NAMES:-localhost}
+      - DOCKER_STEPCA_INIT_PASSWORD_FILE=/home/step/secrets/password
+      - DOCKER_STEPCA_INIT_ACME=true
+    volumes:
+      - /etc/stepca:/home/step
+    ports:
+      - "9000:9000"
 `

@@ -1,6 +1,9 @@
 package keyring
 
-import "github.com/zalando/go-keyring"
+import (
+	"github.com/alytaphoenix/argus/config"
+	"github.com/zalando/go-keyring"
+)
 
 const service = "argus"
 
@@ -27,7 +30,31 @@ const (
 	KeyHAToken         = "homeassistant_token"
 	KeyLokiToken       = "loki_token"
 	KeyHermesAPIKey    = "hermes_api_key"
+	KeySonarrAPIKey    = "sonarr_api_key"
+	KeyRadarrAPIKey    = "radarr_api_key"
+	KeyLidarrAPIKey    = "lidarr_api_key"
+	KeyReadarrAPIKey   = "readarr_api_key"
+	KeyWhisparrAPIKey  = "whisparr_api_key"
+	KeyProwlarrAPIKey  = "prowlarr_api_key"
+	KeyBazarrAPIKey    = "bazarr_api_key"
+	KeyOverseerrAPIKey = "overseerr_api_key"
+	KeyTautulliAPIKey  = "tautulli_api_key"
 )
+
+// AllKeys returns every global credential key stored under the argus service.
+// Per-node SSH keys (SSHNodeKey) are dynamic and not included. Used by the
+// Keys screen drift guard test to ensure every key is settable in the TUI.
+func AllKeys() []string {
+	return []string{
+		KeyProxmoxSecret, KeyProxmoxPassword, KeySaltPassword, KeyNomadToken,
+		KeySSHPassword, KeyWazuhPassword, KeyCrowdSecAPIKey, KeyMatchboxToken,
+		KeyTechnitiumToken, KeyPrometheusToken, KeyAnthropicAPIKey, KeyTrueNASAPIKey,
+		KeyPlexToken, KeyHAToken, KeyLokiToken, KeyHermesAPIKey,
+		KeySonarrAPIKey, KeyRadarrAPIKey, KeyLidarrAPIKey, KeyReadarrAPIKey,
+		KeyWhisparrAPIKey, KeyProwlarrAPIKey, KeyBazarrAPIKey, KeyOverseerrAPIKey,
+		KeyTautulliAPIKey,
+	}
+}
 
 // SSHNodeKey returns the keyring key for a per-node SSH password.
 // The actual password for node "pve1" is stored as "ssh_node_pve1".
@@ -64,12 +91,36 @@ func IsSet(key string) bool {
 	return err == nil
 }
 
-// Overlay fills *target from the keychain when it is empty and the key exists.
-// Values already set (config file or env) are never overwritten.
+// Overlay fills *target from the keychain when the key exists. Keychain
+// values take priority over config-file and env values — this matches the
+// documented precedence ("Config-file values are only fallbacks; when a
+// keychain entry exists, it wins", docs/configuration.md) and ensures a
+// stale plaintext secret in the config file cannot shadow a rotated
+// keychain entry.
 func Overlay(target *string, key string) {
-	if *target == "" {
-		if v, err := Load(key); err == nil {
-			*target = v
-		}
+	if v, err := Load(key); err == nil {
+		*target = v
+	}
+}
+
+// OverlayServarr overlays Keychain-stored API keys onto every *arr app
+// config. Keychain values win over config-file api_key values (see Overlay).
+func OverlayServarr(cfg *config.Config) {
+	apps := []struct {
+		key string
+		dst *string
+	}{
+		{KeySonarrAPIKey, &cfg.Servarr.Sonarr.APIKey},
+		{KeyRadarrAPIKey, &cfg.Servarr.Radarr.APIKey},
+		{KeyLidarrAPIKey, &cfg.Servarr.Lidarr.APIKey},
+		{KeyReadarrAPIKey, &cfg.Servarr.Readarr.APIKey},
+		{KeyWhisparrAPIKey, &cfg.Servarr.Whisparr.APIKey},
+		{KeyProwlarrAPIKey, &cfg.Servarr.Prowlarr.APIKey},
+		{KeyBazarrAPIKey, &cfg.Servarr.Bazarr.APIKey},
+		{KeyOverseerrAPIKey, &cfg.Servarr.Overseerr.APIKey},
+		{KeyTautulliAPIKey, &cfg.Servarr.Tautulli.APIKey},
+	}
+	for _, a := range apps {
+		Overlay(a.dst, a.key)
 	}
 }

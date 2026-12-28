@@ -11,7 +11,6 @@ import (
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"github.com/alytaphoenix/argus/db"
 )
@@ -88,7 +87,7 @@ func (m AlertRoutesModel) handleKey(msg tea.KeyMsg) (AlertRoutesModel, tea.Cmd) 
 
 	if m.confirmDelete {
 		switch key {
-		case "y", "Y", "enter":
+		case "y", "Y":
 			id := m.confirmDeleteID
 			name := m.confirmDeleteName
 			m.confirmDelete = false
@@ -306,7 +305,7 @@ func (m AlertRoutesModel) View() string {
 	}
 
 	if m.confirmDelete {
-		sb.WriteString("\n" + styleError.Render(fmt.Sprintf("  Delete alert route %q? [Y/n]", m.confirmDeleteName)))
+		sb.WriteString("\n" + styleError.Render(fmt.Sprintf("  Delete alert route %q? [y/N]", m.confirmDeleteName)))
 	} else if m.notice != "" {
 		sb.WriteString("\n" + styleDim.Render("  "+m.notice))
 	}
@@ -327,18 +326,14 @@ func (m AlertRoutesModel) viewList() string {
 		enStyle := styleDim
 		enStr := "no"
 		if r.Enabled {
-			enStyle = lipgloss.NewStyle().Foreground(colorGreen)
+			enStyle = styleRunning
 			enStr = "yes"
 		}
 		line := fmt.Sprintf("  %-4d %-20s %-12s %-12s %-8s  %s",
 			r.ID, truncate(r.Name, 20),
 			truncate(r.Source, 12), truncate(r.Severity, 12),
 			enStyle.Render(enStr), truncate(r.WebhookURL, 40))
-		if i == m.cursor {
-			sb.WriteString(styleSelected.Render(line) + "\n")
-		} else {
-			sb.WriteString(line + "\n")
-		}
+		writeRow(&sb, line, i == m.cursor)
 	}
 	return sb.String()
 }
@@ -376,4 +371,8 @@ func (m AlertRoutesModel) helpStr() string {
 		return "  tab advance · enter save · esc cancel"
 	}
 	return "  ↑/↓ navigate · n new · e edit · d delete · t test webhook · b back"
+}
+
+func (m AlertRoutesModel) capturesKeys() bool {
+	return m.editing || m.confirmDelete
 }

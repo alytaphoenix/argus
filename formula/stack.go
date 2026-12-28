@@ -15,6 +15,10 @@ func FromStack(def stack.Definition) (Formula, error) {
 	if err := def.Validate(); err != nil {
 		return Formula{}, err
 	}
+	render, err := def.Resolved()
+	if err != nil {
+		return Formula{}, err
+	}
 	f := Formula{
 		ID:           def.Name,
 		Name:         def.Name,
@@ -30,8 +34,8 @@ func FromStack(def stack.Definition) (Formula, error) {
 		Docs: fmt.Sprintf("Declarative stack from %s. Installs containers under %s on minion %s.",
 			stackSource(def), def.InstallRoot, def.Target),
 		Files: map[string]string{
-			"init.sls":     def.SLS(),
-			"compose.yaml": def.Compose(),
+			"init.sls":     render.SLS(),
+			"compose.yaml": render.Compose(),
 		},
 	}
 	for _, svc := range def.Services {

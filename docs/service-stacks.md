@@ -66,6 +66,9 @@ config_owner = "ubuntu:ubuntu"       # optional owner for config_path
 user = "1000:1000"                   # optional container user[:group]
 command = ["gateway", "run"]         # optional container command
 health_path = "/ping"
+network_mode = "service:vpn"         # optional: host, none, bridge, or service:<id>
+cap_add = ["NET_ADMIN"]               # optional Linux capabilities
+devices = ["/dev/net/tun"]            # optional host device passthrough
 
 [[service]]
 id     = "worker"
@@ -91,7 +94,47 @@ Rules enforced before rendering:
 - `command` arguments are non-empty single lines; `config_owner` and `user`
   are `user[:group]` (numeric IDs or names). A stack sets `config_owner` when
   the container runs as a non-root UID that must write its bind mount.
+- `network_mode` is `host`, `none`, `bridge`, or `service:<id>` naming another
+  service in the same stack (never itself). A service that joins a namespace
+  publishes no port and declares no `health_path`, because docker-compose
+  rejects port publishing on a joining container — the port and the probe belong
+  to the service whose namespace is shared.
+- `cap_add` entries are upper-case capability names; `devices` entries are
+  absolute host paths, optionally `host:container`.
+- An env value of `keychain:<item>` reads that Keychain item when the Compose
+  file and SLS are rendered. A missing item fails `apply` before anything is
+  pushed, and the reference — never the secret — is what TOML output and error
+  messages carry.
 - Unknown TOML keys are errors, so a typo never silently changes behavior.
+
+### VPN sidecar
+
+To confine one container to a VPN, give the tunnel its own service and let the
+other join its namespace. The tunnel container owns the published port and the
+health probe, and it is the DNS name the rest of the stack must use:
+
+```toml
+[[service]]
+  id = "vpn"
+  image = "qmcgaw/gluetun:latest"
+  port = 8080                        # the shared namespace's published port
+  config_path = "vpn/config"
+  health_path = "/"                  # probes the confined app through the tunnel
+  cap_add = ["NET_ADMIN"]
+  devices = ["/dev/net/tun"]
+  env = { VPN_SERVICE_PROVIDER = "mullvad", VPN_TYPE = "wireguard", WIREGUARD_PRIVATE_KEY = "keychain:mullvad_wg_private_key", WIREGUARD_ADDRESSES = "10.68.32.30/32" }
+
+[[service]]
+  id = "downloader"
+  image = "lscr.io/linuxserver/qbittorrent:latest"
+  config_path = "downloader/config"
+  network_mode = "service:vpn"       # no port, no health_path
+```
+
+The confined container has no route of its own, so the tunnel's firewall is the
+kill switch: if the handshake drops, the app stops sending rather than falling
+back to the host's address. Point other services at `vpn:<port>`, not at the
+confined service's id — it no longer has a name on the stack network.
 
 ## Provisioning the target VM
 

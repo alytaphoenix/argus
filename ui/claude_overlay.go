@@ -34,8 +34,7 @@ func NewClaudeOverlay(client *api.ClaudeClient) ClaudeOverlayModel {
 	ti.Placeholder = "ask about your homelab… (e.g. which VMs are stopped?)"
 	ti.CharLimit = 256
 
-	sp := spinner.New()
-	sp.Spinner = spinner.Dot
+	sp := newSpinner()
 
 	return ClaudeOverlayModel{
 		client:  client,

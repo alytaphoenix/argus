@@ -6,8 +6,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-28
+
 ### Added
 
+- Stacks can confine one container to a VPN. `[[service]]` gained
+  `network_mode` (`host`, `none`, `bridge`, or `service:<id>`), `cap_add`, and
+  `devices`; a service that joins another namespace may publish no port and
+  declare no health check, because docker-compose rejects port publishing on a
+  joining container. Env values also accept `keychain:<item>`, resolved only
+  while rendering the Compose file and SLS, so a stack can reference a WireGuard
+  private key without carrying it. See
+  [docs/service-stacks.md](docs/service-stacks.md).
 - Stack-driven provisioning: an optional `[provision]` block creates the
   stack's target VM from a Proxmox cloud image or template, injects cloud-init
   SSH access, installs and accepts the Salt minion key, then applies the stack.
@@ -68,9 +78,57 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - [docs/truenas.md](docs/truenas.md): transport matrix, per-subcommand
   REST/JSON-RPC mapping, and behaviour notes. Verified against
   `TrueNAS-27.0.0-RC.1`.
+- Usability overhaul across the CLI and TUI: per-subcommand help with
+  consistent exit codes (2=usage, 1=runtime, 0=help), uniform `y`/`Y`
+  confirmation for destructive actions, a shared styles kit, a
+  context-sensitive help registry (`H`), stable tab navigation with a
+  back-stack and a `ctrl+p` section palette, `--json` output and command
+  aliases, and a generated `docs/KEYBINDINGS.md` (`go generate ./ui`).
+- Salt as a first-class integration: `[salt]` is the single source of truth
+  for salt-api (`[bootstrap] salt_*` become optional overrides), the client
+  logs in lazily so a down salt-api no longer disables the Salt tab, the
+  guided setup (`s`) tests the connection before saving, and key management
+  (`K`) accepts/rejects/deletes minion keys.
+- Base-services preflight and one-key wiring on the Services screen: a live
+  status banner, `P` for the full report (Salt master, domain, Technitium
+  DNS + zone, Traefik ingress, step-ca ACME), and `W` to auto-configure DNS
+  records, Traefik routes, and certificates for all enabled services when
+  the preflight passes. Warnings (e.g. no step-ca) don't block.
+- Cloudflare Tunnel support: `[tunnel]` config, a `cloudflared` formula,
+  per-service public exposure toggled with `t`, and `W` publishing
+  cloudflared ingress rules (`<slug>.<domain>`, or
+  `<slug>.<tunnel-id>.cfargotunnel.com` without a domain).
+- IPAM: subnets and IP assignments (Services → IPAM tab) with conflict
+  detection against the service registry, service hosts, and provisioned
+  VMs — duplicate IPs, assignments outside every subnet, observed-hostname
+  mismatches, and overlapping subnets. New `ipam/` package.
+- `argus inventory`: generates a markdown/JSON inventory document from live
+  Proxmox (nodes, guests with agent- or config-discovered IPs) plus the
+  local registry, IPAM data, and provisioning records (`--out`, `--json`,
+  `--offline`).
+- SSO for services: `[sso]` config, an `authelia` formula (Authelia + Redis
+  with auto-generated secrets), forward-auth middleware written by `W`, and
+  per-service login requirements toggled with `s`.
+- `argus homepage`: builds and serves a dynamic index page of all services
+  with live status probes and links to the right address (Traefik FQDN when
+  a domain is configured, direct `host:port` otherwise). `--once` renders
+  static HTML; `[homepage] listen` embeds the server in the TUI.
+- SSH key distribution: the Salt tab's `D` pushes the argus public key
+  (`~/.ssh/argus_ed25519.pub`) to every online minion's `authorized_keys`
+  idempotently, with permission and ownership enforcement. The `sshkey`
+  package gains `AuthorizedKeysCommand`/`RemoveAuthorizedKeyCommand` for
+  rotation tooling.
+- `stepca` formula: deploys `smallstep/step-ca` with an ACME provisioner
+  (self-initializing container, generated CA password), completing
+  automatic certificates for wired routes.
+- Hermes guided setup from the orchestration checklist: tests the
+  connection before saving, stores the API key in the OS keychain.
 
 ### Changed
 
+- The Services list gained `Tun` and `SSO` badge columns, and service
+  registry rows can be repointed at a new backend host
+  (`db.UpdateServiceHost`).
 - TrueNAS writes over REST send an explicit `Content-Length` instead of relying
   on chunked framing.
 - Provisioning resolves the cloud-init key the same way on every path — form
@@ -85,6 +143,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Technitium reachability checks misread authentication failures as "server
+  down": the API returns auth errors as HTTP 200 with an error payload, which
+  the old ping treated as unreachable. Any API response now counts as
+  reachable, with distinct preflight hints for unreachable vs bad token
+  (also fixes the DNS tab status).
+- Servarr and edge services returned 502 through Traefik because their
+  registry hostnames did not resolve from the Traefik container. Registry
+  entries can now be repointed at IP backends and re-wired (`W`).
 - `argus stack`, `argus vm`, and `argus bootstrap` ignored their help flags.
   The subcommand default (`list`, `plan`) only applied to a non-dash first
   argument, so `argus stack --help` ran `list` and printed that command's flag

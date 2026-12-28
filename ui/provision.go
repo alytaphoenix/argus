@@ -60,8 +60,7 @@ type ProvisionModel struct {
 
 func NewProvisionModel(client *api.Client, node api.Node, defaults config.DefaultsConfig,
 	database *db.DB, dnsClient *api.TechnitiumClient, domain string) ProvisionModel {
-	s := spinner.New()
-	s.Spinner = spinner.Dot
+	s := newSpinner()
 
 	inputs := make([]textinput.Model, provFieldCount)
 	for i := range inputs {
@@ -471,11 +470,7 @@ func (m ProvisionModel) Update(msg tea.Msg) (ProvisionModel, tea.Cmd) {
 func (m ProvisionModel) View() string {
 	var sb strings.Builder
 
-	sb.WriteString(styleTitle.Render("⚡ argus") +
-		styleDim.Render(" › ") +
-		styleBold.Render(m.node.Name) +
-		styleDim.Render(" › ") +
-		styleBold.Render("provision VM") + "\n\n")
+	sb.WriteString(renderHeader(m.node.Name, "provision VM") + "\n\n")
 
 	field := func(label string, idx int) {
 		prefix := "  "
@@ -540,3 +535,7 @@ func (m ProvisionModel) View() string {
 	sb.WriteString(styleHelp.Render("  tab/↓ next  shift+tab/↑ prev  ctrl+L load CI profile  ctrl+s submit  esc cancel") + "\n")
 	return sb.String()
 }
+
+// capturesKeys always returns true: the whole provisioning screen is a
+// multi-field form; tab always means "next field" here.
+func (m ProvisionModel) capturesKeys() bool { return true }

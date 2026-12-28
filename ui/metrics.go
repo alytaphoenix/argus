@@ -132,8 +132,7 @@ type MetricsModel struct {
 }
 
 func NewMetricsModel(database *db.DB, promClient *api.PrometheusClient, lokiClient *api.LokiClient, cfg config.Config) MetricsModel {
-	s := spinner.New()
-	s.Spinner = spinner.Dot
+	s := newSpinner()
 
 	ti := textinput.New()
 	ti.Placeholder = "PromQL expression"
@@ -459,9 +458,7 @@ func (m *MetricsModel) enterTab(tab metricsTab) tea.Cmd {
 func (m MetricsModel) View() string {
 	var sb strings.Builder
 
-	sb.WriteString(styleTitle.Render("⚡ argus") +
-		styleDim.Render(" › ") +
-		styleBold.Render("metrics") + "\n\n")
+	sb.WriteString(renderHeader("metrics") + "\n\n")
 
 	// Tab bar
 	tabs := []string{"Overview", "Proxmox", "Nomad", "Salt", "Alerts", "Scrape Config", "Loki"}
@@ -1082,4 +1079,8 @@ func generateScrapeConfigUI(cfg config.Config) string {
 	sb.WriteString("#   Salt:     use salt-exporter README for dashboard JSON\n")
 
 	return sb.String()
+}
+
+func (m MetricsModel) capturesKeys() bool {
+	return m.customActive || m.lokiActive
 }

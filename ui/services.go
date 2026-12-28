@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -10,6 +11,8 @@ import (
 	"github.com/alytaphoenix/argus/api"
 	"github.com/alytaphoenix/argus/config"
 	"github.com/alytaphoenix/argus/db"
+	"github.com/alytaphoenix/argus/ipam"
+	"github.com/alytaphoenix/argus/wiring"
 )
 
 // ── Service Templates ─────────────────────────────────────────────────────────
@@ -65,10 +68,11 @@ const (
 	svcTabCerts
 	svcTabTrueNAS
 	svcTabHomeAssistant
+	svcTabIPAM
 	svcTabCount
 )
 
-var svcTabLabels = []string{"Services", "DNS", "Certificates", "TrueNAS", "Home Assistant"}
+var svcTabLabels = []string{"Services", "DNS", "Certificates", "TrueNAS", "Home Assistant", "IPAM"}
 
 // ── Provision / register dialog state ────────────────────────────────────────
 
@@ -141,6 +145,13 @@ type ServicesModel struct {
 	dnsPendingRecord api.DNSRecord
 	dnsPendingZone   string
 
+	// svcConfirmAction gates destructive Services-tab actions behind an
+	// explicit y/Y: "delete" (remove a service) and "wire" (push pillar +
+	// state to the Salt master).
+	svcConfirmAction string
+	svcConfirmID     int64
+	svcConfirmName   string
+
 	// Certs tab
 	certs      []db.Certificate
 	certCursor int
@@ -185,6 +196,24 @@ type ServicesModel struct {
 	// Salt wiring
 	saltClient   *api.SaltClient
 	masterMinion string
+
+	// Base-services preflight (services_preflight.go)
+	preflight        *wiring.Report
+	preflightLoading bool
+	showPreflight    bool
+
+	// IPAM tab (services_ipam.go)
+	ipamSubnets       []db.Subnet
+	ipamAssignments   []db.IPAssignment
+	ipamConflicts     []ipam.Conflict
+	ipamCursor        int
+	ipamLoaded        bool
+	addingIPAM        bool
+	ipamFormMode      string // "subnet" | "assignment"
+	ipamFields        [ipamFieldCount]textinput.Model
+	ipamFieldFocus    int
+	ipamConfirmDelete bool
+	ipamPendingRow    ipamRow
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -204,8 +233,7 @@ func NewServicesModel(dnsClient *api.TechnitiumClient, caClient *api.StepCAClien
 	database *db.DB, cfg config.Config, appSettings db.AppSettings,
 	saltClient *api.SaltClient) ServicesModel {
 
-	sp := spinner.New()
-	sp.Spinner = spinner.Dot
+	sp := newSpinner()
 
 	svcFields := [svcFieldCount]textinput.Model{}
 	placeholders := []string{"name", "node (optional)", "hostname / IP", "port", "tcp|http|https", "notes (optional)"}
@@ -242,6 +270,7 @@ func NewServicesModel(dnsClient *api.TechnitiumClient, caClient *api.StepCAClien
 		bannedHosts:   make(map[string]bool),
 		svcFields:     svcFields,
 		dnsFields:     dnsFields,
+		ipamFields:    newIPAMFields(),
 		templateFilter: func() textinput.Model {
 			ti := textinput.New()
 			ti.Placeholder = "filter templates…"
@@ -250,11 +279,14 @@ func NewServicesModel(dnsClient *api.TechnitiumClient, caClient *api.StepCAClien
 		}(),
 		saltClient:   saltClient,
 		masterMinion: cfg.Salt.MasterMinion,
+		// Base-services preflight runs on load so the banner is populated
+		// on first paint; P re-runs it, W wires everything when it fits.
+		preflightLoading: true,
 	}
 }
 
 func (m ServicesModel) Init() tea.Cmd {
-	cmds := []tea.Cmd{m.spinner.Tick, m.loadAll(), m.loadServiceHosts(), m.loadBannedHosts()}
+	cmds := []tea.Cmd{m.spinner.Tick, m.loadAll(), m.loadServiceHosts(), m.loadBannedHosts(), m.preflightCmd()}
 	if m.trueNASClient != nil {
 		cmds = append(cmds, m.loadTrueNAS())
 	}
@@ -270,6 +302,17 @@ func (m ServicesModel) Update(msg tea.Msg) (ServicesModel, tea.Cmd) {
 		return m, cmd
 	}
 
+	// Base-services preflight result.
+	if pm, ok := msg.(svcPreflightMsg); ok {
+		m.preflight = &pm.report
+		m.preflightLoading = false
+		if pm.blocked {
+			m.showPreflight = true
+			m.notice = "base services don't fit yet — see what to fix (P)"
+		}
+		return m, nil
+	}
+
 	// Per-tab message dispatch — each tab file implements updateXxx(msg) (ServicesModel, tea.Cmd, bool)
 	if m2, cmd, ok := m.updateSvc(msg); ok {
 		return m2, cmd
@@ -281,6 +324,9 @@ func (m ServicesModel) Update(msg tea.Msg) (ServicesModel, tea.Cmd) {
 		return m2, cmd
 	}
 	if m2, cmd, ok := m.updateHA(msg); ok {
+		return m2, cmd
+	}
+	if m2, cmd, ok := m.updateIPAM(msg); ok {
 		return m2, cmd
 	}
 
@@ -302,6 +348,64 @@ func (m ServicesModel) Update(msg tea.Msg) (ServicesModel, tea.Cmd) {
 func (m ServicesModel) handleKey(msg tea.KeyMsg) (ServicesModel, tea.Cmd) {
 	key := msg.String()
 
+	// Preflight overlay takes priority over everything else.
+	if m.showPreflight {
+		switch key {
+		case "P", "esc", "q":
+			m.showPreflight = false
+			return m, nil
+		case "W":
+			m.showPreflight = false
+			m.svcConfirmAction = "wireAll"
+			m.svcConfirmName = m.masterMinion
+			return m, nil
+		case "R":
+			m.preflightLoading = true
+			return m, m.preflightCmd()
+		}
+		return m, nil
+	}
+
+	if m.svcConfirmAction != "" {
+		if confirmAnswer(key) {
+			action, id := m.svcConfirmAction, m.svcConfirmID
+			m.svcConfirmAction, m.svcConfirmID, m.svcConfirmName = "", 0, ""
+			switch action {
+			case "delete":
+				return m, m.deleteServiceCmd(id)
+			case "tunnel":
+				// Flip the exposure flag; the current value lives on the row.
+				newVal := true
+				for _, s := range m.services {
+					if s.ID == id {
+						newVal = !s.Tunnel
+						break
+					}
+				}
+				return m, m.toggleTunnelCmd(id, newVal)
+			case "sso":
+				newVal := true
+				for _, s := range m.services {
+					if s.ID == id {
+						newVal = !s.SSO
+						break
+					}
+				}
+				return m, m.toggleSSOCmd(id, newVal)
+			case "wire":
+				m.notice = "pushing pillar + state to " + m.masterMinion + "…"
+				return m, m.wiringApplyCmd()
+			case "wireAll":
+				m.notice = "checking base services, then wiring everything…"
+				return m, m.wireAllCmd()
+			}
+			return m, nil
+		}
+		m.svcConfirmAction, m.svcConfirmID, m.svcConfirmName = "", 0, ""
+		m.notice = "cancelled"
+		return m, nil
+	}
+
 	if m.dialog != svcDialogNone {
 		return m.handleDialog(key)
 	}
@@ -313,6 +417,9 @@ func (m ServicesModel) handleKey(msg tea.KeyMsg) (ServicesModel, tea.Cmd) {
 	}
 	if m.addingDNS {
 		return m.handleDNSForm(key, msg)
+	}
+	if m.addingIPAM {
+		return m.handleIPAMForm(key, msg)
 	}
 	if m.dnsConfirmDelete {
 		return m.handleDNSTab(key)
@@ -352,6 +459,8 @@ func (m ServicesModel) handleKey(msg tea.KeyMsg) (ServicesModel, tea.Cmd) {
 		return m.handleTrueNASTab(key)
 	case svcTabHomeAssistant:
 		return m.handleHATab(key)
+	case svcTabIPAM:
+		return m.handleIPAMTab(key)
 	}
 	return m, nil
 }
@@ -375,6 +484,10 @@ func (m *ServicesModel) lazyLoadTab(tab servicesTab) tea.Cmd {
 			m.haLoading = true
 			return m.loadHA()
 		}
+	case svcTabIPAM:
+		if !m.ipamLoaded {
+			return m.loadIPAM()
+		}
 	}
 	return nil
 }
@@ -384,8 +497,15 @@ func (m *ServicesModel) lazyLoadTab(tab servicesTab) tea.Cmd {
 func (m ServicesModel) View() string {
 	var b strings.Builder
 
+	if m.showPreflight {
+		return m.viewPreflightOverlay()
+	}
+
 	b.WriteString(m.renderTabBar())
 	b.WriteString("\n")
+	if m.tab == svcTabServices {
+		b.WriteString(m.baseBanner())
+	}
 
 	contentHeight := m.height - 6
 	if contentHeight < 4 {
@@ -404,10 +524,52 @@ func (m ServicesModel) View() string {
 		b.WriteString(m.viewTrueNAS(contentHeight))
 	case svcTabHomeAssistant:
 		b.WriteString(m.viewHomeAssistant(contentHeight))
+	case svcTabIPAM:
+		b.WriteString(m.viewIPAM(contentHeight))
 	}
 
 	b.WriteString("\n")
-	if m.notice != "" {
+	if m.ipamConfirmDelete {
+		prompt := fmt.Sprintf("Delete %s?", m.ipamRowDescription(m.ipamPendingRow))
+		b.WriteString(styleError.Render("  " + prompt + " " + confirmLabel))
+	} else if m.svcConfirmAction != "" {
+		var prompt string
+		switch m.svcConfirmAction {
+		case "delete":
+			prompt = fmt.Sprintf("Delete service %q?", m.svcConfirmName)
+		case "tunnel":
+			exposing := true
+			for _, s := range m.services {
+				if s.ID == m.svcConfirmID {
+					exposing = !s.Tunnel
+					break
+				}
+			}
+			if exposing {
+				prompt = fmt.Sprintf("Expose %q publicly via the Cloudflare Tunnel?", m.svcConfirmName)
+			} else {
+				prompt = fmt.Sprintf("Remove public tunnel exposure for %q?", m.svcConfirmName)
+			}
+		case "sso":
+			protecting := true
+			for _, s := range m.services {
+				if s.ID == m.svcConfirmID {
+					protecting = !s.SSO
+					break
+				}
+			}
+			if protecting {
+				prompt = fmt.Sprintf("Require SSO login for %q?", m.svcConfirmName)
+			} else {
+				prompt = fmt.Sprintf("Remove SSO login requirement for %q?", m.svcConfirmName)
+			}
+		case "wire":
+			prompt = fmt.Sprintf("Push pillar + state to Salt master %q?", m.svcConfirmName)
+		case "wireAll":
+			prompt = "Wire DNS + routes + certs for ALL services? (preflight runs first)"
+		}
+		b.WriteString(styleError.Render("  " + prompt + " " + confirmLabel))
+	} else if m.notice != "" {
 		b.WriteString(styleDim.Render("  " + m.notice))
 	}
 	b.WriteString("\n")
@@ -443,6 +605,8 @@ func (m ServicesModel) helpString() string {
 		s = m.trueNASHelpString()
 	case svcTabHomeAssistant:
 		s = m.haHelpString()
+	case svcTabIPAM:
+		s = m.ipamHelpString()
 	}
 	// Only advertise q=quit at the top level — modals/forms may need "q" as
 	// literal input, and their help strings already describe tab/enter/esc.
@@ -450,4 +614,11 @@ func (m ServicesModel) helpString() string {
 		s += " · q quit"
 	}
 	return s
+}
+
+func (m ServicesModel) capturesKeys() bool {
+	return m.addingSvc || m.addingDNS || m.pickingTemplate ||
+		m.dialog != svcDialogNone || m.dnsConfirmDelete ||
+		m.svcConfirmAction != "" || m.showPreflight ||
+		m.addingIPAM || m.ipamConfirmDelete
 }

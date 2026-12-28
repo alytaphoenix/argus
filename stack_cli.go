@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -30,13 +31,38 @@ A stack file defines the Salt minion, install root, media mount, and one or
 more [[service]] blocks. argus renders a Compose file and Salt state from it.
 `
 
+const stackListUsage = `Usage: argus stack list [--json]
+
+List available stacks (built-in plus ~/.config/argus/stacks/*.toml).
+`
+
+const stackShowUsage = `Usage: argus stack show NAME [--compose|--sls|--toml]
+
+Show a stack summary, or render one artifact: --compose (compose.yaml),
+--sls (Salt state), --toml (stack definition). The output flags are
+mutually exclusive.
+`
+
+const stackInitUsage = `Usage: argus stack init NAME [--target MINION] [--force]
+
+Write a built-in stack definition to ~/.config/argus/stacks/NAME.toml so it
+can be edited. --force overwrites an existing file.
+`
+
+const stackApplyUsage = `Usage: argus stack apply NAME [--target MINION] [--dry-run] --yes
+
+Render and apply a stack to its Salt minion. --yes is required; --dry-run
+prints what would be applied without changing the minion.
+`
+
 func runStack(args []string) {
-	if len(args) > 0 && (args[0] == "help" || args[0] == "-h" || args[0] == "--help") {
+	if len(args) > 0 && isHelpArg(args[0]) {
 		fmt.Print(stackUsage)
 		return
 	}
+	rejectLeadingFlags("argus stack", stackUsage, args)
 	cmd := "list"
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+	if len(args) > 0 {
 		cmd = args[0]
 		args = args[1:]
 	}
@@ -93,6 +119,9 @@ func loadStackRegistry() (*formula.Registry, error) {
 }
 
 func runStackList(args []string) {
+	if printSubHelp(stackListUsage, args) {
+		return
+	}
 	fs := flag.NewFlagSet("argus stack list", flag.ExitOnError)
 	jsonOut := fs.Bool("json", false, "emit JSON")
 	_ = fs.Parse(args)
@@ -104,16 +133,23 @@ func runStackList(args []string) {
 	}
 	ids := registry.StackIDs()
 	if *jsonOut {
-		fmt.Print("[")
-		for i, id := range ids {
-			f, _ := registry.Get(id)
-			if i > 0 {
-				fmt.Print(",")
-			}
-			fmt.Printf(`{"id":%q,"target":%q,"install_root":%q,"services":%d}`,
-				f.ID, f.TargetMinion, stackRoot(f), len(stackServices(f)))
+		type stackRow struct {
+			ID          string `json:"id"`
+			Target      string `json:"target"`
+			InstallRoot string `json:"install_root"`
+			Services    int    `json:"services"`
 		}
-		fmt.Println("]")
+		rows := make([]stackRow, 0, len(ids))
+		for _, id := range ids {
+			f, _ := registry.Get(id)
+			rows = append(rows, stackRow{
+				ID:          f.ID,
+				Target:      f.TargetMinion,
+				InstallRoot: stackRoot(f),
+				Services:    len(stackServices(f)),
+			})
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(rows)
 		return
 	}
 	if len(ids) == 0 {
@@ -139,6 +175,9 @@ func runStackList(args []string) {
 }
 
 func runStackShow(args []string) {
+	if printSubHelp(stackShowUsage, args) {
+		return
+	}
 	fs := flag.NewFlagSet("argus stack show", flag.ExitOnError)
 	compose := fs.Bool("compose", false, "print the rendered compose.yaml")
 	sls := fs.Bool("sls", false, "print the rendered Salt state")
@@ -146,6 +185,16 @@ func runStackShow(args []string) {
 	_ = fs.Parse(reorderStackArgs(args))
 	if fs.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "argus stack show: NAME is required")
+		os.Exit(2)
+	}
+	outFlags := 0
+	for _, b := range []bool{*compose, *sls, *tomlOut} {
+		if b {
+			outFlags++
+		}
+	}
+	if outFlags > 1 {
+		fmt.Fprintln(os.Stderr, "argus stack show: --compose, --sls and --toml are mutually exclusive; pick one")
 		os.Exit(2)
 	}
 	name := fs.Arg(0)
@@ -191,6 +240,9 @@ func runStackShow(args []string) {
 }
 
 func runStackInit(args []string) {
+	if printSubHelp(stackInitUsage, args) {
+		return
+	}
 	fs := flag.NewFlagSet("argus stack init", flag.ExitOnError)
 	target := fs.String("target", "", "Salt minion to run the stack on")
 	force := fs.Bool("force", false, "overwrite an existing stack file")
@@ -246,6 +298,9 @@ func runStackInit(args []string) {
 }
 
 func runStackApply(args []string) {
+	if printSubHelp(stackApplyUsage, args) {
+		return
+	}
 	fs := flag.NewFlagSet("argus stack apply", flag.ExitOnError)
 	yes := fs.Bool("yes", false, "apply the stack")
 	dryRun := fs.Bool("dry-run", false, "render and plan without changing the host")
@@ -263,11 +318,11 @@ func runStackApply(args []string) {
 
 	cfg, err := loadConfig()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "config error: %v\n", configErrorHint(err))
 		os.Exit(1)
 	}
 	if err := cfg.Validate(); err != nil {
-		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "config error: %v\n", configErrorHint(err))
 		os.Exit(1)
 	}
 	registry, defs, err := stackRegistryWithTarget(name, *target)
@@ -540,19 +595,19 @@ func newCLIManager(cfg *config.Config, registry *formula.Registry) (*bootstrap.M
 	if err != nil {
 		return nil, "", err
 	}
-	masterID := cfg.Bootstrap.SaltMasterID
+	// Salt settings derive from [salt] via ResolveSaltAPI; [bootstrap]
+	// salt_* fields are optional overrides.
+	resolved := cfg.ResolveSaltAPI()
+	masterID := resolved.MasterID
 	if masterID == "" {
 		masterID = "proxmox"
 	}
 	ip := resolveIP(host)
-	apiURL := cfg.Bootstrap.SaltAPIURL
+	apiURL := resolved.APIURL
 	if apiURL == "" {
 		apiURL = "https://" + ip + ":8000"
 	}
-	apiUser := cfg.Bootstrap.SaltAPIUser
-	if apiUser == "" {
-		apiUser = "saltapi"
-	}
+	apiUser := resolved.APIUser
 	saltPass := cfg.Salt.Password
 	if saltPass == "" {
 		saltPass, _ = gkr.Load(gkr.KeySaltPassword)

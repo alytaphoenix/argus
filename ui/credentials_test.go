@@ -158,10 +158,11 @@ func TestVMKeyGenerateAsksBeforeReplacingExistingKey(t *testing.T) {
 		t.Error("declining rotation must not rewrite the config")
 	}
 
-	// Confirming replaces the pair.
+	// Confirming replaces the pair. Confirmation requires an explicit y —
+	// enter must not fire it (see confirmAnswer in confirm.go).
 	next, _ = m.Update(keyMsg("g"))
 	m = next
-	_, cmd = m.Update(keyMsg("enter"))
+	_, cmd = m.Update(keyMsg("y"))
 	msg := runVMKeyCmd(t, cmd)
 	if msg.err != nil {
 		t.Fatalf("confirmed rotate: %v", msg.err)
@@ -593,5 +594,23 @@ func TestVMKeyGenerateLeavesOperatorSSHKeyAlone(t *testing.T) {
 	}
 	if !strings.Contains(string(saved), operatorKey) {
 		t.Errorf("config lost the operator ssh_key:\n%s", saved)
+	}
+}
+
+// TestCredRowsCoverAllKeyringKeys is a drift guard: every global credential
+// key in the keyring package must be settable from the Keys screen. If a new
+// key is added to keyring.AllKeys() without a credRows entry, this fails.
+func TestCredRowsCoverAllKeyringKeys(t *testing.T) {
+	rowKeys := make(map[string]bool, len(credRows))
+	for _, r := range credRows {
+		if rowKeys[r.key] {
+			t.Errorf("duplicate credRows entry for key %q", r.key)
+		}
+		rowKeys[r.key] = true
+	}
+	for _, k := range gkr.AllKeys() {
+		if !rowKeys[k] {
+			t.Errorf("keyring key %q has no credRows entry — not settable from the Keys screen", k)
+		}
 	}
 }

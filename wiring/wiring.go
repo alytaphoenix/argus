@@ -48,6 +48,13 @@ type Options struct {
 	ACMEDir    string
 	StaticPath string
 	TokenPath  string
+
+	// Tunnel publishes flagged services on public Cloudflare Tunnel hostnames.
+	Tunnel TunnelOptions
+
+	// SSO protects flagged services with forward-auth via an Authelia-style
+	// identity provider.
+	SSO SSOOptions
 }
 
 // FromConfig builds wiring options from the loaded argus configuration.
@@ -70,6 +77,8 @@ func FromConfig(cfg *config.Config) Options {
 		DNSToken:     strings.TrimSpace(cfg.Technitium.Token),
 		IngressIP:    ingress,
 		ACMEURL:      cfg.StepCA.ACMEEndpoint(),
+		Tunnel:       TunnelFromConfig(cfg, cfg.Salt.MasterMinion, cfg.Globals.Domain),
+		SSO:          SSOFromConfig(cfg, cfg.Globals.Domain),
 	}
 }
 
@@ -130,6 +139,7 @@ type serviceEntry struct {
 	dnsValue string
 	traefik  bool
 	cert     bool
+	sso      bool
 }
 
 // serviceEntries selects and normalises the services that should be wired.
@@ -183,6 +193,7 @@ func serviceEntries(services []db.Service, o Options) []serviceEntry {
 			dnsValue: dnsTarget,
 			traefik:  useTraefik,
 			cert:     useTraefik && resolver != "" && o.IngressIP != "" && o.Domain != "",
+			sso:      svc.SSO && useTraefik && o.SSO.Enabled(),
 		})
 	}
 	return out
@@ -209,6 +220,7 @@ func PillarData(services []db.Service, o Options) map[string]interface{} {
 			"dns_value": e.dnsValue,
 			"traefik":   e.traefik,
 			"cert":      e.cert,
+			"sso":       e.sso,
 		}
 	}
 	return map[string]interface{}{
@@ -220,6 +232,7 @@ func PillarData(services []db.Service, o Options) map[string]interface{} {
 		"traefik_static_path":   o.StaticPath,
 		"stepca_cert_resolver":  o.CertResolver(),
 		"traefik_static_config": StaticConfig(o),
+		"sso_verify_url":        o.SSO.VerifyURL(),
 		"services":              svcMap,
 	}
 }
@@ -238,6 +251,7 @@ func Pillar(services []db.Service, o Options) string {
 	fmt.Fprintf(&b, "traefik_acme_dir: %q\n", data["traefik_acme_dir"])
 	fmt.Fprintf(&b, "traefik_static_path: %q\n", data["traefik_static_path"])
 	fmt.Fprintf(&b, "stepca_cert_resolver: %q\n", data["stepca_cert_resolver"])
+	fmt.Fprintf(&b, "sso_verify_url: %q\n", data["sso_verify_url"])
 	b.WriteString("traefik_static_config: |\n")
 	for _, line := range strings.Split(strings.TrimRight(StaticConfig(o), "\n"), "\n") {
 		fmt.Fprintf(&b, "  %s\n", line)
@@ -254,6 +268,7 @@ func Pillar(services []db.Service, o Options) string {
 		fmt.Fprintf(&b, "    dns_value: %q\n", e.dnsValue)
 		fmt.Fprintf(&b, "    traefik: %v\n", e.traefik)
 		fmt.Fprintf(&b, "    cert: %v\n", e.cert)
+		fmt.Fprintf(&b, "    sso: %v\n", e.sso)
 	}
 	return b.String()
 }
@@ -312,6 +327,9 @@ func Apply(ctx context.Context, salt *api.SaltClient, services []db.Service, o O
 	jid, err := salt.ApplyStateWithPillar(ctx, o.MasterMinion, "services.wiring", PillarData(services, o))
 	if err != nil {
 		return "", fmt.Errorf("apply services.wiring: %w", err)
+	}
+	if err := ApplyTunnel(ctx, salt, services, o.Tunnel, o.MasterMinion); err != nil {
+		return jid, fmt.Errorf("apply tunnel: %w", err)
 	}
 	return jid, nil
 }

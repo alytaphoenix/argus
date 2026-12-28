@@ -31,8 +31,7 @@ type NodesModel struct {
 }
 
 func NewNodesModel(client *api.Client, hasSalt, hasNomad bool, database *db.DB) NodesModel {
-	s := spinner.New()
-	s.Spinner = spinner.Dot
+	s := newSpinner()
 	return NodesModel{
 		client:    client,
 		database:  database,
@@ -152,7 +151,7 @@ func (m NodesModel) Update(msg tea.Msg) (NodesModel, tea.Cmd) {
 func (m NodesModel) View() string {
 	var sb strings.Builder
 
-	sb.WriteString(styleTitle.Render("⚡ argus") + "  " + styleDim.Render("proxmox homelab") + "\n\n")
+	sb.WriteString(renderHeader("proxmox homelab") + "\n\n")
 
 	if m.loading {
 		sb.WriteString("  " + m.spinner.View() + " loading nodes...\n")
@@ -179,7 +178,7 @@ func (m NodesModel) View() string {
 	const barW = 12
 	header := fmt.Sprintf("  %-20s %-8s  %-20s %-24s  %-16s  %s",
 		"NODE", "STATUS", "CPU", "MEMORY", "CPU 24H", "UPTIME")
-	sb.WriteString(styleDim.Render(header) + "\n")
+	sb.WriteString(styleSubtle.Render(header) + "\n")
 	sb.WriteString(styleDim.Render("  "+strings.Repeat("─", max(m.width-4, 70))) + "\n")
 
 	for i, n := range m.nodes {
@@ -203,11 +202,7 @@ func (m NodesModel) View() string {
 			fmtUptime(n.Uptime),
 		)
 
-		if i == m.cursor {
-			sb.WriteString(styleSelected.Render(line) + "\n")
-		} else {
-			sb.WriteString(line + "\n")
-		}
+		writeRow(&sb, line, i == m.cursor)
 	}
 
 	sb.WriteString("\n  " + nodeHelpStr(m.hasSalt, m.hasNomad) + "\n")

@@ -70,3 +70,49 @@ func ids(fs []Formula) []string {
 	}
 	return out
 }
+
+// TestBaseServiceFormulasRegistered guards the formulas the base-services
+// story depends on: removing or renaming one breaks preflight hints and
+// the Orch bootstrap checklist.
+func TestBaseServiceFormulasRegistered(t *testing.T) {
+	r, err := BuiltinRegistry()
+	if err != nil {
+		t.Fatalf("BuiltinRegistry: %v", err)
+	}
+	cases := []struct {
+		id       string
+		provides string
+		depends  string
+	}{
+		{"technitium", "dns", "docker"},
+		{"traefik", "traefik", "docker"},
+		{"cloudflared", "tunnel", "docker"},
+		{"authelia", "sso", "docker"},
+		{"stepca", "certs", "docker"},
+	}
+	for _, tc := range cases {
+		f, ok := r.Get(tc.id)
+		if !ok {
+			t.Errorf("formula %q missing from the builtin registry", tc.id)
+			continue
+		}
+		if !containsStr(f.Provides, tc.provides) {
+			t.Errorf("formula %q provides %v, want %q", tc.id, f.Provides, tc.provides)
+		}
+		if !containsStr(f.DependsOn, tc.depends) {
+			t.Errorf("formula %q depends on %v, want %q", tc.id, f.DependsOn, tc.depends)
+		}
+		if len(f.Files) == 0 {
+			t.Errorf("formula %q has no files", tc.id)
+		}
+	}
+}
+
+func containsStr(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
+}

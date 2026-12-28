@@ -7,7 +7,12 @@ Start with the [project README](../README.md) if you are new to argus.
 | [Bootstrap and formulas](bootstrap.md) | Platform bootstrap, Salt runtime, opinionated formula registry, TUI/CLI. |
 | [Service stacks](service-stacks.md) | Declarative TOML stacks, install paths, target minions, built-in servarr. |
 | [Service DNS and TLS](service-wiring.md) | Automatic Technitium records, Traefik routes, and step-ca ACME certificates. |
+| [IPAM](ipam.md) | Subnets, IP assignments, and conflict detection across the inventory. |
+| [Inventory docs](inventory.md) | `argus inventory` — auto-generated markdown/JSON doc from live Proxmox + local DB. |
+| [SSO](sso.md) | Authelia-style forward-auth on Traefik; `s` flags services, `W` wires the middleware. |
+| [Homepage](homepage.md) | `argus homepage` — live index page of all services, built from the inventory. |
 | [Configuration](configuration.md) | Auth, secrets, env vars, every config section, MCP registration. |
+| [Keybindings](KEYBINDINGS.md) | Every screen's keys — generated from the code, kept in sync by a test. |
 | [TrueNAS](truenas.md) | REST vs JSON-RPC/WebSocket transports, `argus truenas` CLI reference. |
 | [Deployment](deployment.md) | Workstation install, Proxmox host bootstrap, systemd, upgrades, uninstall. |
 | [Architecture](architecture.md) | Packages, screens, data flow, clients, MCP, metrics. |

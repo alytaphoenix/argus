@@ -33,6 +33,18 @@ var credRows = []credRow{
 	{gkr.KeyAnthropicAPIKey, "Anthropic API key", true},
 	{gkr.KeyTrueNASAPIKey, "TrueNAS API key", true},
 	{gkr.KeyPlexToken, "Plex token (X-Plex-Token)", true},
+	{gkr.KeyHAToken, "Home Assistant token", true},
+	{gkr.KeyLokiToken, "Loki token", true},
+	{gkr.KeyHermesAPIKey, "Hermes API key", true},
+	{gkr.KeySonarrAPIKey, "Sonarr API key", true},
+	{gkr.KeyRadarrAPIKey, "Radarr API key", true},
+	{gkr.KeyLidarrAPIKey, "Lidarr API key", true},
+	{gkr.KeyReadarrAPIKey, "Readarr API key", true},
+	{gkr.KeyWhisparrAPIKey, "Whisparr API key", true},
+	{gkr.KeyProwlarrAPIKey, "Prowlarr API key", true},
+	{gkr.KeyBazarrAPIKey, "Bazarr API key", true},
+	{gkr.KeyOverseerrAPIKey, "Overseerr API key", true},
+	{gkr.KeyTautulliAPIKey, "Tautulli API key", true},
 }
 
 type credSection int
@@ -98,7 +110,7 @@ func (m CredentialsModel) Update(msg tea.Msg) (CredentialsModel, tea.Cmd) {
 	case tea.KeyMsg:
 		if m.confirmDelete {
 			switch msg.String() {
-			case "y", "Y", "enter":
+			case "y", "Y":
 				m.confirmDelete = false
 				if m.confirmVMKey != "" {
 					action := m.confirmVMKey
@@ -363,9 +375,7 @@ func (m CredentialsModel) Update(msg tea.Msg) (CredentialsModel, tea.Cmd) {
 func (m CredentialsModel) View() string {
 	var sb strings.Builder
 
-	sb.WriteString(styleTitle.Render("⚡ argus") +
-		styleDim.Render(" › ") +
-		styleBold.Render("credentials & keys") + "\n\n")
+	sb.WriteString(renderHeader("credentials & keys") + "\n\n")
 
 	sb.WriteString(styleDim.Render(`  Keychain-backed secrets are not written to the config file.`) + "\n")
 	sb.WriteString(styleDim.Render(`  Cloud-init passwords and Servarr API keys live in the local DB/config (0600).`) + "\n")
@@ -421,14 +431,14 @@ func (m CredentialsModel) View() string {
 		var label string
 		switch {
 		case m.confirmVMKey == vmKeyConfirmClear:
-			label = "Clear the default cloud-init SSH public key? New VMs get no key until one is set. [Y/n]"
+			label = "Clear the default cloud-init SSH public key? New VMs get no key until one is set. [y/N]"
 		case m.confirmVMKey == vmKeyConfirmRotate:
 			label = "Generate a NEW keypair at the managed path, replacing the existing one? " +
-				"Only future VMs change; existing VMs keep the old key. [Y/n]"
+				"Only future VMs change; existing VMs keep the old key. [y/N]"
 		case m.confirmDeleteGlobal:
-			label = fmt.Sprintf("Delete %q from Keychain? [Y/n]", m.confirmDeleteRow.displayName)
+			label = fmt.Sprintf("Delete %q from Keychain? [y/N]", m.confirmDeleteRow.displayName)
 		default:
-			label = fmt.Sprintf("Delete SSH credentials for %q? [Y/n]", m.confirmDeleteNode.Node)
+			label = fmt.Sprintf("Delete SSH credentials for %q? [y/N]", m.confirmDeleteNode.Node)
 		}
 		sb.WriteString(styleError.Render("  "+label) + "\n\n")
 		sb.WriteString(styleHelp.Render("  Y confirm  n cancel") + "\n")
@@ -455,7 +465,7 @@ func (m CredentialsModel) View() string {
 
 func (m CredentialsModel) viewGlobal(sb *strings.Builder) {
 	header := fmt.Sprintf("  %-28s  %s", "CREDENTIAL", "KEYCHAIN")
-	sb.WriteString(styleDim.Render(header) + "\n")
+	sb.WriteString(styleSubtle.Render(header) + "\n")
 	sb.WriteString(styleDim.Render("  "+strings.Repeat("─", max(m.width-4, 44))) + "\n")
 
 	for i, row := range credRows {
@@ -464,11 +474,7 @@ func (m CredentialsModel) viewGlobal(sb *strings.Builder) {
 			stored = styleRunning.Render("● set")
 		}
 		line := fmt.Sprintf("  %-28s  %s", row.displayName, stored)
-		if i == m.cursor {
-			sb.WriteString(styleSelected.Render(line) + "\n")
-		} else {
-			sb.WriteString(line + "\n")
-		}
+		writeRow(sb, line, i == m.cursor)
 	}
 }
 
@@ -476,7 +482,7 @@ func (m CredentialsModel) viewNodes(sb *strings.Builder) {
 	sb.WriteString(styleDim.Render("  Per-node SSH overrides loaded from keychain before global SSH password.") + "\n\n")
 
 	header := fmt.Sprintf("  %-20s  %-12s  %s", "NODE", "SSH USER", "KEYCHAIN")
-	sb.WriteString(styleDim.Render(header) + "\n")
+	sb.WriteString(styleSubtle.Render(header) + "\n")
 	sb.WriteString(styleDim.Render("  "+strings.Repeat("─", max(m.width-4, 44))) + "\n")
 
 	for i, nc := range m.nodeCreds {
@@ -499,4 +505,11 @@ func (m CredentialsModel) viewNodes(sb *strings.Builder) {
 	} else {
 		sb.WriteString(styleDim.Render(addLine) + "\n")
 	}
+}
+
+// capturesKeys: paste dialogs, confirmations and in-flight key work all own
+// the keyboard — leaving them mid-operation would abandon a half-answered
+// prompt.
+func (m CredentialsModel) capturesKeys() bool {
+	return m.editing || m.confirmDelete || m.vmKeySaving
 }

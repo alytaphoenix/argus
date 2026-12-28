@@ -52,6 +52,11 @@ type SecurityModel struct {
 	csChecked   bool
 	csLoading   bool
 
+	// unbanConfirm gates "d"/"u" (unban a decision): lifting a ban must
+	// never fire on a stray keypress.
+	unbanConfirm  bool
+	unbanDecision api.CrowdSecDecision
+
 	// Wazuh tab
 	wazuhAgents  []api.WazuhAgent
 	wazuhAlerts  []api.WazuhAlert
@@ -99,8 +104,7 @@ type SecurityModel struct {
 
 func NewSecurityModel(csClient *api.CrowdSecClient, wazuhClient *api.WazuhClient,
 	proxmoxClient *api.Client, database *db.DB, appSettings db.AppSettings) SecurityModel {
-	sp := spinner.New()
-	sp.Spinner = spinner.Dot
+	sp := newSpinner()
 
 	ti := textinput.New()
 	ti.Placeholder = "IP or hostname to scan"
@@ -593,13 +597,25 @@ func (m SecurityModel) handleKey(msg tea.KeyMsg) (SecurityModel, tea.Cmd) {
 	// Remediation confirmation dialog
 	if m.scanConfirm {
 		switch key {
-		case "y", "enter":
+		case "y", "Y":
 			f := m.scanConfirmFinding
 			return m, m.remediateCmd(f)
-		case "n", "esc":
+		case "n", "esc", "enter":
 			m.scanConfirm = false
 			m.notice = "remediation cancelled"
 		}
+		return m, nil
+	}
+
+	// Unban confirmation dialog
+	if m.unbanConfirm {
+		if confirmAnswer(key) {
+			d := m.unbanDecision
+			m.unbanConfirm = false
+			return m, m.unbanCmd(d.ID)
+		}
+		m.unbanConfirm = false
+		m.notice = "unban cancelled"
 		return m, nil
 	}
 
@@ -715,8 +731,8 @@ func (m SecurityModel) handleCSTab(key string) (SecurityModel, tea.Cmd) {
 		}
 	case "d", "u":
 		if m.csCursor < len(m.csDecisions) {
-			id := m.csDecisions[m.csCursor].ID
-			return m, m.unbanCmd(id)
+			m.unbanConfirm = true
+			m.unbanDecision = m.csDecisions[m.csCursor]
 		}
 	case "r":
 		m.csLoading = true
@@ -842,7 +858,10 @@ func (m SecurityModel) View() string {
 		b.WriteString(m.viewCVE(contentH))
 	}
 
-	if m.notice != "" {
+	if m.unbanConfirm {
+		b.WriteString("\n" + styleError.Render(fmt.Sprintf("  Unban %s %q (%s)? %s",
+			m.unbanDecision.Scope, m.unbanDecision.Value, m.unbanDecision.Scenario, confirmLabel)))
+	} else if m.notice != "" {
 		b.WriteString("\n" + styleDim.Render("  "+m.notice))
 	}
 	b.WriteString("\n" + styleDim.Render(m.helpStr()))
@@ -866,7 +885,7 @@ func (m SecurityModel) renderStatusHeader() string {
 		}
 		parts = append(parts, lipgloss.NewStyle().Foreground(clr).Render("● "+txt))
 	} else {
-		parts = append(parts, lipgloss.NewStyle().Foreground(colorRed).Render("● CrowdSec: offline"))
+		parts = append(parts, styleStopped.Render("● CrowdSec: offline"))
 	}
 
 	// Wazuh
@@ -886,7 +905,7 @@ func (m SecurityModel) renderStatusHeader() string {
 		}
 		parts = append(parts, lipgloss.NewStyle().Foreground(clr).Render("● "+txt))
 	} else {
-		parts = append(parts, lipgloss.NewStyle().Foreground(colorRed).Render("● Wazuh: offline"))
+		parts = append(parts, styleStopped.Render("● Wazuh: offline"))
 	}
 
 	// Scan summary
@@ -910,16 +929,7 @@ func (m SecurityModel) renderStatusHeader() string {
 }
 
 func (m SecurityModel) renderTabBar() string {
-	var parts []string
-	for i, label := range secTabLabels {
-		l := " " + label + " "
-		if secTab(i) == m.tab {
-			parts = append(parts, styleTabActive.Render("▸"+l))
-		} else {
-			parts = append(parts, styleTabInactive.Render(" "+l))
-		}
-	}
-	return strings.Join(parts, styleDim.Render("│")) + styleDim.Render("  ←/→ switch")
+	return renderTabs(secTabLabels, int(m.tab))
 }
 
 func (m SecurityModel) viewCrowdSec(height int) string {
@@ -951,7 +961,7 @@ func (m SecurityModel) viewCrowdSec(height int) string {
 	}
 
 	if len(m.csDecisions) == 0 {
-		b.WriteString(lipgloss.NewStyle().Foreground(colorGreen).Render("  ✓ No active bans\n"))
+		b.WriteString(styleRunning.Render("  ✓ No active bans\n"))
 	} else {
 		hdr := fmt.Sprintf("  %-6s %-18s %-36s %-10s  %s\n", "ID", "Value", "Scenario", "Duration", "Origin")
 		b.WriteString(styleSubtle.Render(hdr))
@@ -1015,9 +1025,9 @@ func (m SecurityModel) viewWazuh(height int) string {
 			b.WriteString(styleDim.Render(fmt.Sprintf("  … %d more\n", len(m.wazuhAgents)-i)))
 			break
 		}
-		dot := lipgloss.NewStyle().Foreground(colorGreen).Render("●")
+		dot := styleRunning.Render("●")
 		if a.Status != "active" {
-			dot = lipgloss.NewStyle().Foreground(colorRed).Render("●")
+			dot = styleStopped.Render("●")
 		}
 		osStr := sanitizeText(a.OS.Platform)
 		if a.OS.Name != "" {
@@ -1028,11 +1038,11 @@ func (m SecurityModel) viewWazuh(height int) string {
 		if svcHost, ok := m.serviceHosts[a.IP]; ok {
 			switch svcHost.RegistrationType {
 			case "managed":
-				managedBadge = lipgloss.NewStyle().Foreground(colorGreen).Render("[M]")
+				managedBadge = styleRunning.Render("[M]")
 			case "unmanaged":
 				managedBadge = styleDim.Render("[U]")
 			default:
-				managedBadge = lipgloss.NewStyle().Foreground(colorYellow).Render("[?]")
+				managedBadge = stylePaused.Render("[?]")
 			}
 		}
 		row := fmt.Sprintf("  %-3s  %-22s %-16s %-10s %-14s  %-16s  %s\n",
@@ -1048,8 +1058,7 @@ func (m SecurityModel) viewWazuh(height int) string {
 	if len(m.wazuhAlerts) > 0 {
 		b.WriteString(fmt.Sprintf("\n  Recent alerts (24h): %d total", len(m.wazuhAlerts)))
 		if m.wazuhSummary.CriticalAlerts > 0 {
-			b.WriteString(lipgloss.NewStyle().Foreground(colorRed).
-				Render(fmt.Sprintf("  ⚠ %d critical", m.wazuhSummary.CriticalAlerts)))
+			b.WriteString(styleStopped.Render(fmt.Sprintf("  ⚠ %d critical", m.wazuhSummary.CriticalAlerts)))
 		}
 		b.WriteString("\n")
 	}
@@ -1108,8 +1117,8 @@ func (m SecurityModel) viewScan(height int) string {
 	// Confirmation dialog
 	if m.scanConfirm {
 		f := m.scanConfirmFinding
-		b.WriteString(lipgloss.NewStyle().Foreground(colorYellow).Bold(true).Render(fmt.Sprintf(
-			"  Remediate: %s on %s\n  Action: %s\n  Press y/enter to apply, n/esc to cancel.",
+		b.WriteString(stylePausedBold.Render(fmt.Sprintf(
+			"  Remediate: %s on %s\n  Action: %s\n  Press y to apply, n/esc to cancel.",
 			f.Check, f.Target, f.RemAction)) + "\n\n")
 		return b.String()
 	}
@@ -1158,7 +1167,7 @@ func (m SecurityModel) viewScan(height int) string {
 		if i == m.scanCursor {
 			b.WriteString(styleSelected.Render(row) + "\n")
 		} else {
-			b.WriteString(scanSevStyle(f.Severity).Render(row) + "\n")
+			b.WriteString(severityStyle(f.Severity).Render(row) + "\n")
 		}
 	}
 
@@ -1215,7 +1224,7 @@ func (m SecurityModel) viewCVE(height int) string {
 
 		hdr := fmt.Sprintf("  %-16s %-12s %-10s %-20s %-12s  %s",
 			"CVE ID", "Severity", "Package", "Installed", "Fixed In", "Title")
-		b.WriteString(styleDim.Render(hdr) + "\n")
+		b.WriteString(styleSubtle.Render(hdr) + "\n")
 		b.WriteString(styleDim.Render("  "+strings.Repeat("─", min(m.width-4, 100))) + "\n")
 
 		visible := height - 10
@@ -1227,7 +1236,7 @@ func (m SecurityModel) viewCVE(height int) string {
 				b.WriteString(styleDim.Render(fmt.Sprintf("  … %d more", len(m.cveFindings)-visible)) + "\n")
 				break
 			}
-			sevStyle := scanSevStyle(strings.ToLower(f.Severity))
+			sevStyle := severityStyle(f.Severity)
 			row := fmt.Sprintf("  %-16s %-12s %-10s %-20s %-12s  %s",
 				truncate(f.ID, 16),
 				sevStyle.Render(truncate(f.Severity, 12)),
@@ -1266,38 +1275,32 @@ func (m SecurityModel) helpStr() string {
 func severityColor(t string) lipgloss.Style {
 	switch strings.ToLower(t) {
 	case "ban":
-		return lipgloss.NewStyle().Foreground(colorRed)
+		return styleStopped
 	case "captcha", "throttle":
-		return lipgloss.NewStyle().Foreground(colorYellow)
+		return stylePaused
 	default:
 		return lipgloss.NewStyle()
 	}
 }
 
+// severityStyle maps a severity word (critical/high/medium/low) to its
+// display style. Case-insensitive; unknown severities render dim. Shared by
+// the Wazuh alerts, scan findings, and CVE tabs.
 func severityStyle(sev string) lipgloss.Style {
-	switch sev {
+	switch strings.ToLower(sev) {
 	case "critical":
-		return lipgloss.NewStyle().Foreground(colorRed).Bold(true)
+		return styleError
 	case "high":
-		return lipgloss.NewStyle().Foreground(colorRed)
+		return styleStopped
 	case "medium":
-		return lipgloss.NewStyle().Foreground(colorYellow)
+		return stylePaused
+	case "low":
+		return styleText
 	default:
 		return styleDim
 	}
 }
 
-func scanSevStyle(sev string) lipgloss.Style {
-	switch sev {
-	case "critical":
-		return lipgloss.NewStyle().Foreground(colorRed).Bold(true)
-	case "high":
-		return lipgloss.NewStyle().Foreground(colorRed)
-	case "medium":
-		return lipgloss.NewStyle().Foreground(colorYellow)
-	case "low":
-		return lipgloss.NewStyle().Foreground(colorWhite)
-	default:
-		return styleDim
-	}
+func (m SecurityModel) capturesKeys() bool {
+	return m.scanEditing || m.cveEditing || m.scanConfirm || m.unbanConfirm
 }

@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -16,6 +15,7 @@ import (
 	"github.com/alytaphoenix/argus/config"
 	"github.com/alytaphoenix/argus/db"
 	gkr "github.com/alytaphoenix/argus/keyring"
+	"github.com/alytaphoenix/argus/metrics"
 	"github.com/alytaphoenix/argus/ui"
 )
 
@@ -31,22 +31,68 @@ Usage:
   argus stack        List/show/init/apply declarative service stacks
   argus vm           List guests or destroy a stopped guest
   argus truenas      Configure/manage TrueNAS (datasets, services, NFS)
+  argus inventory    Generate a markdown inventory doc (live Proxmox + local DB)
+  argus homepage     Serve/build the dynamic homelab index page
+  argus help <cmd>   Show help for a command
   argus --version    Print the version
   argus --help       Show this help
+
+Companion binaries: argus-metrics-server (Prometheus exporter) and
+argus-mcp-server (MCP stdio server for AI agents).
 
 Config file: ~/.config/argus/config.toml (override with the ARGUS_CONFIG env var)
 See config.toml.example in the repo for all available settings.`
 
+const configUsage = `Usage: argus config
+
+Launch the interactive config editor. Sections: Proxmox, globals, VM
+defaults, Salt, Nomad, metrics, security, services, media, AI.
+Secrets (passwords, tokens, API keys) are stored in the OS keychain via the
+TUI Keys screen (?); the editor shows them as read-only.
+
+Config file: ~/.config/argus/config.toml (override with ARGUS_CONFIG).
+`
+
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
-		case "-h", "--help", "help":
+		case "-h", "--help":
+			fmt.Println(usage)
+			os.Exit(0)
+		case "help":
+			// argus help <cmd> dispatches to that command's usage.
+			if len(os.Args) > 2 {
+				switch os.Args[2] {
+				case "config":
+					fmt.Print(configUsage)
+				case "bootstrap":
+					fmt.Print(bootstrapUsage)
+				case "stack":
+					fmt.Print(stackUsage)
+				case "vm":
+					fmt.Print(vmUsage)
+				case "truenas":
+					fmt.Println(trueNASUsage)
+				case "inventory":
+					fmt.Print(inventoryUsage)
+				case "homepage":
+					fmt.Print(homepageUsage)
+				default:
+					fmt.Fprintf(os.Stderr, "argus: unknown command %q\n\n%s\n", os.Args[2], usage)
+					os.Exit(2)
+				}
+				os.Exit(0)
+			}
 			fmt.Println(usage)
 			os.Exit(0)
 		case "-v", "--version", "version":
 			fmt.Println("argus " + version)
 			os.Exit(0)
 		case "config":
+			if len(os.Args) > 2 && isHelpArg(os.Args[2]) {
+				fmt.Print(configUsage)
+				os.Exit(0)
+			}
 			runConfigEditor()
 		case "bootstrap":
 			runBootstrap(os.Args[2:])
@@ -59,6 +105,12 @@ func main() {
 			os.Exit(0)
 		case "truenas":
 			runTrueNASCLI(os.Args[2:])
+			os.Exit(0)
+		case "inventory":
+			runInventory(os.Args[2:])
+			os.Exit(0)
+		case "homepage":
+			runHomepage(os.Args[2:])
 			os.Exit(0)
 		default:
 			fmt.Fprintf(os.Stderr, "argus: unknown command %q\n\n%s\n", os.Args[1], usage)
@@ -102,13 +154,15 @@ func main() {
 
 	proxmoxClient := api.NewClient(cfg)
 
+	// Login is lazy (first request authenticates), so a temporarily-down
+	// salt-api no longer disables Salt at startup — screens show
+	// "unreachable, R to retry" instead of "not configured".
 	var saltClient *api.SaltClient
 	if cfg.Salt.URL != "" {
-		sc, err := api.NewSaltClient(cfg.Salt)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "salt warning: %v (continuing without Salt)\n", err)
-		} else {
+		if sc, err := api.NewSaltClient(cfg.Salt); err == nil {
 			saltClient = sc
+		} else {
+			fmt.Fprintf(os.Stderr, "salt warning: %v (continuing without Salt)\n", err)
 		}
 	}
 
@@ -172,11 +226,25 @@ func main() {
 		}()
 	}
 
+	// Start the embedded homelab index server in the background if configured.
+	if cfg.Homepage.Listen != "" {
+		go func() {
+			logger := embeddedServerLogger()
+			if err := startHomepageServer(cfg.Homepage.Listen, database, cfg, logger); err != nil {
+				logger.Printf("homepage server error: %v", err)
+			}
+		}()
+	}
+
 	p := tea.NewProgram(
-		ui.NewApp(proxmoxClient, saltClient, nomadClient, promClient, lokiClient,
-			dnsClient, caClient, claudeClient, matchboxClient, csClient, wazuhClient,
-			trueNASClient, plexClient, haClient, hermesClient,
-			sshUser, sshPassword, cfg.Defaults, *cfg, database, guidedSetup),
+		ui.NewApp(ui.Deps{
+			Client: proxmoxClient, Salt: saltClient, Nomad: nomadClient,
+			Prometheus: promClient, Loki: lokiClient, DNS: dnsClient, StepCA: caClient,
+			Claude: claudeClient, Matchbox: matchboxClient, CrowdSec: csClient, Wazuh: wazuhClient,
+			TrueNAS: trueNASClient, Plex: plexClient, HomeAssistant: haClient, Hermes: hermesClient,
+			SSHUser: sshUser, SSHPassword: sshPassword,
+			Defaults: cfg.Defaults, Config: *cfg, Database: database, GuidedSetup: guidedSetup,
+		}),
 		tea.WithAltScreen(),
 	)
 
@@ -225,6 +293,7 @@ func loadConfig() (*config.Config, error) {
 	gkr.Overlay(&cfg.Loki.Token, gkr.KeyLokiToken)
 	gkr.Overlay(&cfg.HomeAssistant.Token, gkr.KeyHAToken)
 	gkr.Overlay(&cfg.Hermes.APIKey, gkr.KeyHermesAPIKey)
+	gkr.OverlayServarr(cfg)
 	return cfg, nil
 }
 
@@ -267,7 +336,7 @@ func startMetricsServer(listen string, database *db.DB, cfg *config.Config, logg
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		writeMetricsText(w, snap)
+		metrics.Write(w, snap)
 	})
 
 	logger.Printf("argus metrics listening on %s/metrics", listen)
@@ -281,57 +350,4 @@ func startMetricsServer(listen string, database *db.DB, cfg *config.Config, logg
 		MaxHeaderBytes:    1 << 20,
 	}
 	return srv.ListenAndServe()
-}
-
-// writeMetricsText writes Prometheus text format to w.
-func writeMetricsText(w http.ResponseWriter, s *db.MetricsSnapshot) {
-	ts := s.ComputedAt.UnixMilli()
-
-	// HELP/TYPE must appear exactly once per metric family or Prometheus
-	// rejects the scrape.
-	headerDone := map[string]bool{}
-	g := func(name, help string, labels map[string]string, value float64) {
-		if !headerDone[name] {
-			fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n", name, help, name)
-			headerDone[name] = true
-		}
-		if len(labels) == 0 {
-			fmt.Fprintf(w, "%s %g %d\n", name, value, ts)
-			return
-		}
-		var parts []string
-		for k, v := range labels {
-			parts = append(parts, fmt.Sprintf(`%s=%q`, k, v))
-		}
-		fmt.Fprintf(w, "%s{%s} %g %d\n", name, strings.Join(parts, ","), value, ts)
-	}
-
-	g("argus_provisioned_vms_total", "Total provisioned VMs tracked", nil, float64(s.ProvisionedTotal))
-	for status, n := range s.VMsByStatus {
-		g("argus_provisioned_vms_by_status", "Provisioned VMs by last known status",
-			map[string]string{"status": status}, float64(n))
-	}
-	g("argus_salt_applies_24h_total", "Salt state.apply calls (last 24h)", nil, float64(s.SaltApplies24h))
-	g("argus_salt_apply_successes_24h_total", "Successful salt applies (last 24h)", nil, float64(s.SaltSuccesses24h))
-	g("argus_salt_apply_failures_24h_total", "Failed salt applies (last 24h)", nil, float64(s.SaltApplies24h-s.SaltSuccesses24h))
-	if s.SaltApplies24h > 0 {
-		g("argus_salt_apply_success_rate", "Salt apply success rate 0-1 (last 24h)", nil,
-			float64(s.SaltSuccesses24h)/float64(s.SaltApplies24h))
-	}
-	for minion, n := range s.SaltMinionActivity {
-		g("argus_salt_minion_applies_24h_total", "Salt applies per minion (last 24h)",
-			map[string]string{"minion": minion}, float64(n))
-	}
-	g("argus_nomad_jobs_running", "Nomad jobs with status=running", nil, float64(s.NomadJobsRunning))
-	g("argus_nomad_jobs_dead", "Nomad jobs with status=dead", nil, float64(s.NomadJobsDead))
-	g("argus_nomad_jobs_pending", "Nomad jobs with status=pending", nil, float64(s.NomadJobsPending))
-	g("argus_nomad_job_events_today_total", "Nomad job state-change events today", nil, float64(s.NomadEventsToday))
-	for _, p := range s.TopCIProfiles {
-		g("argus_cloud_init_profile_vms", "VMs per cloud-init profile",
-			map[string]string{"profile": p.Name}, float64(p.Count))
-	}
-	for _, p := range s.TopSaltProfiles {
-		g("argus_salt_profile_applies", "Salt applies per salt profile",
-			map[string]string{"profile": p.Name}, float64(p.Count))
-	}
 }

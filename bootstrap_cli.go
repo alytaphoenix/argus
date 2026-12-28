@@ -21,26 +21,69 @@ import (
 )
 
 const bootstrapUsage = `Usage:
-  argus bootstrap plan     [--formulas IDS] [--dry-run] [--json]
-  argus bootstrap apply    [--formulas IDS] --yes [--json]
-  argus bootstrap status   [--json]
+  argus bootstrap plan     [--formulas IDS] [--dry-run] [--json] [SSH/Salt flags]
+  argus bootstrap apply    [--formulas IDS] --yes [--dry-run] [--json] [SSH/Salt flags]
+  argus bootstrap status   [--json] [SSH/Salt flags]
   argus bootstrap formulas [--json]
 
 Bootstrap prepares the Salt master, the Salt API PAM user, and minion keys on
 the Proxmox host, then installs formulas onto it. The SSH target defaults to
 the Proxmox host ([globals] ssh_host / ssh_key). apply requires --yes.
+Running "argus bootstrap" with no subcommand prints this help; it never
+touches the host.
+
+SSH flags:   --ssh-host HOST --ssh-user USER --ssh-key PATH --ssh-password PW
+Salt flags:  --salt-master-id ID --salt-api-url URL --salt-api-user USER
+             --salt-password PW
+Common:      --formulas IDS (comma-separated, default: baseline) --dry-run
+             --json --yes
+`
+
+const bootstrapPlanUsage = `Usage: argus bootstrap plan [--formulas IDS] [--dry-run] [--json] [SSH/Salt flags]
+
+Inspect the Proxmox host over SSH and print the bootstrap plan without
+changing anything. Use --dry-run with apply to preview changes.
+`
+
+const bootstrapApplyUsage = `Usage: argus bootstrap apply [--formulas IDS] --yes [--dry-run] [--json] [SSH/Salt flags]
+
+Apply the bootstrap plan to the Proxmox host over SSH. --yes is required;
+--dry-run prints the plan without changing the host.
+`
+
+const bootstrapStatusUsage = `Usage: argus bootstrap status [--json] [SSH/Salt flags]
+
+Show the current bootstrap status (same inspection as plan, plus recorded
+installation state from the local database).
+`
+
+const bootstrapFormulasUsage = `Usage: argus bootstrap formulas [--json]
+
+List the formula registry (builtin formulas plus stacks from
+~/.config/argus/stacks) with IDs, categories, and descriptions.
 `
 
 func runBootstrap(args []string) {
-	if len(args) > 0 && (args[0] == "help" || args[0] == "-h" || args[0] == "--help") {
+	if len(args) == 0 || isHelpArg(args[0]) {
 		fmt.Print(bootstrapUsage)
 		return
 	}
+	rejectLeadingFlags("argus bootstrap", bootstrapUsage, args)
 
-	cmd := "plan"
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		cmd = args[0]
-		args = args[1:]
+	cmd, args := args[0], args[1:]
+	subUsage := map[string]string{
+		"plan":     bootstrapPlanUsage,
+		"status":   bootstrapStatusUsage,
+		"apply":    bootstrapApplyUsage,
+		"formulas": bootstrapFormulasUsage,
+	}
+	u, ok := subUsage[cmd]
+	if !ok {
+		fmt.Fprintf(os.Stderr, "argus bootstrap: unknown command %q (plan, apply, status, formulas)\n\n%s", cmd, bootstrapUsage)
+		os.Exit(2)
+	}
+	if printSubHelp(u, args) {
+		return
 	}
 
 	fs := flag.NewFlagSet("argus bootstrap", flag.ExitOnError)
@@ -60,7 +103,7 @@ func runBootstrap(args []string) {
 
 	cfg, err := loadConfig()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "config error: %v\n", configErrorHint(err))
 		os.Exit(1)
 	}
 	client := api.NewClient(cfg)
@@ -103,9 +146,12 @@ func runBootstrap(args []string) {
 	}
 
 	hostIP := resolveIP(host)
+	// Salt settings derive from [salt] via ResolveSaltAPI; flags and the
+	// [bootstrap] salt_* overrides win over the derived values.
+	resolved := cfg.ResolveSaltAPI()
 	masterID := strings.TrimSpace(*saltMasterID)
 	if masterID == "" {
-		masterID = cfg.Bootstrap.SaltMasterID
+		masterID = resolved.MasterID
 	}
 	if masterID == "" {
 		if nodes, nErr := client.Nodes(context.Background()); nErr == nil && len(nodes) > 0 {
@@ -116,17 +162,14 @@ func runBootstrap(args []string) {
 	}
 	apiURL := strings.TrimSpace(*saltAPIURL)
 	if apiURL == "" {
-		apiURL = cfg.Bootstrap.SaltAPIURL
+		apiURL = resolved.APIURL
 	}
 	if apiURL == "" {
 		apiURL = "https://" + hostIP + ":8000"
 	}
 	apiUser := strings.TrimSpace(*saltAPIUser)
 	if apiUser == "" {
-		apiUser = cfg.Bootstrap.SaltAPIUser
-	}
-	if apiUser == "" {
-		apiUser = "saltapi"
+		apiUser = resolved.APIUser
 	}
 	saltPass := *saltPassword
 	if saltPass == "" {
@@ -265,9 +308,8 @@ func runBootstrap(args []string) {
 		cfg.Salt.StateBase = "/srv/salt"
 		cfg.Salt.Insecure = false
 		cfg.Bootstrap.SSHUser = user
-		cfg.Bootstrap.SaltMasterID = masterID
-		cfg.Bootstrap.SaltAPIURL = apiURL
-		cfg.Bootstrap.SaltAPIUser = apiUser
+		// [bootstrap] salt_* are deliberately NOT written: they are optional
+		// overrides that ResolveSaltAPI derives from [salt] when unset.
 		if key != "" && key != cfg.Globals.SSHKey {
 			cfg.Bootstrap.SSHKey = key
 		}

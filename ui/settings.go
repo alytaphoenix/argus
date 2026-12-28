@@ -6,7 +6,6 @@ import (
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"github.com/alytaphoenix/argus/db"
 )
@@ -205,8 +204,7 @@ func (m SettingsModel) viewList() string {
 func (m SettingsModel) viewEditor() string {
 	var b strings.Builder
 
-	b.WriteString(lipgloss.NewStyle().Foreground(colorPink).Bold(true).
-		Render(fmt.Sprintf("  Editing: %s\n", m.editKey)))
+	b.WriteString(styleTitle.Render(fmt.Sprintf("  Editing: %s\n", m.editKey)))
 	if m.editDesc != "" {
 		b.WriteString(styleDim.Render(fmt.Sprintf("  %s\n", m.editDesc)))
 	}
@@ -222,3 +220,5 @@ func (m SettingsModel) helpStr() string {
 	}
 	return "  ↑/↓ navigate · enter/e edit · R reload · b back · q quit"
 }
+
+func (m SettingsModel) capturesKeys() bool { return m.editing }

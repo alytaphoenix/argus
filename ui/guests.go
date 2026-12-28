@@ -51,8 +51,7 @@ type GuestsModel struct {
 }
 
 func NewGuestsModel(client *api.Client, node api.Node, sshUser, sshPassword string, database *db.DB) GuestsModel {
-	s := spinner.New()
-	s.Spinner = spinner.Dot
+	s := newSpinner()
 	return GuestsModel{
 		client:      client,
 		database:    database,
@@ -251,7 +250,7 @@ func (m GuestsModel) Update(msg tea.Msg) (GuestsModel, tea.Cmd) {
 	case tea.KeyMsg:
 		if m.bulkConfirm != "" {
 			switch msg.String() {
-			case "y", "Y", "enter":
+			case "y", "Y":
 				action := m.bulkConfirm
 				m.acting = true
 				m.bulkConfirm = ""
@@ -264,7 +263,7 @@ func (m GuestsModel) Update(msg tea.Msg) (GuestsModel, tea.Cmd) {
 
 		if m.destroyConfirm {
 			switch msg.String() {
-			case "y", "Y", "enter":
+			case "y", "Y":
 				m.destroyConfirm = false
 				m.destroying = true
 				m.err = nil
@@ -278,7 +277,7 @@ func (m GuestsModel) Update(msg tea.Msg) (GuestsModel, tea.Cmd) {
 
 		if m.confirm != confirmNone {
 			switch msg.String() {
-			case "y", "Y", "enter":
+			case "y", "Y":
 				action := "stop"
 				if m.confirm == confirmReboot {
 					action = "reboot"
@@ -407,9 +406,7 @@ func (m GuestsModel) doBulkAction(action string) tea.Cmd {
 func (m GuestsModel) View() string {
 	var sb strings.Builder
 
-	breadcrumb := styleTitle.Render("⚡ argus") +
-		styleDim.Render(" › ") +
-		styleBold.Render(m.node.Name)
+	breadcrumb := renderHeader(m.node.Name)
 	sb.WriteString(breadcrumb + "\n\n")
 
 	if m.loading {
@@ -431,7 +428,7 @@ func (m GuestsModel) View() string {
 
 	header := fmt.Sprintf("  %-6s %-25s %-5s %-10s %7s  %s",
 		"ID", "NAME", "TYPE", "STATUS", "CPU", "MEMORY")
-	sb.WriteString(styleDim.Render(header) + "\n")
+	sb.WriteString(styleSubtle.Render(header) + "\n")
 	sb.WriteString(styleDim.Render("  "+strings.Repeat("─", max(m.width-4, 70))) + "\n")
 
 	for i, g := range m.guests {
@@ -470,11 +467,7 @@ func (m GuestsModel) View() string {
 			memStr,
 		)
 
-		if i == m.cursor {
-			sb.WriteString(styleSelected.Render(line) + "\n")
-		} else {
-			sb.WriteString(line + "\n")
-		}
+		writeRow(&sb, line, i == m.cursor)
 	}
 
 	sb.WriteString("\n")
@@ -483,20 +476,20 @@ func (m GuestsModel) View() string {
 	switch {
 	case m.destroyConfirm:
 		sb.WriteString(styleError.Render(fmt.Sprintf(
-			"  DESTROY VM %d %q and all its disks? This cannot be undone. [Y/n]",
+			"  DESTROY VM %d %q and all its disks? This cannot be undone. [y/N]",
 			m.destroyTarget.VMID, m.destroyTarget.Name)) + "\n")
 	case m.destroying:
 		sb.WriteString("  " + m.spinner.View() + " destroying VM...\n")
 	case m.bulkConfirm == "start":
-		sb.WriteString(stylePaused.Render(fmt.Sprintf("  Start %d selected guests? [Y/n]", selCount)) + "\n")
+		sb.WriteString(stylePaused.Render(fmt.Sprintf("  Start %d selected guests? [y/N]", selCount)) + "\n")
 	case m.bulkConfirm == "stop":
-		sb.WriteString(styleError.Render(fmt.Sprintf("  Stop %d selected guests? [Y/n]", selCount)) + "\n")
+		sb.WriteString(styleError.Render(fmt.Sprintf("  Stop %d selected guests? [y/N]", selCount)) + "\n")
 	case m.bulkConfirm == "reboot":
-		sb.WriteString(stylePaused.Render(fmt.Sprintf("  Reboot %d selected guests? [Y/n]", selCount)) + "\n")
+		sb.WriteString(stylePaused.Render(fmt.Sprintf("  Reboot %d selected guests? [y/N]", selCount)) + "\n")
 	case m.confirm == confirmStop && m.cursor < len(m.guests):
-		sb.WriteString(styleError.Render(fmt.Sprintf("  Stop %q? [Y/n]", m.guests[m.cursor].Name)) + "\n")
+		sb.WriteString(styleError.Render(fmt.Sprintf("  Stop %q? [y/N]", m.guests[m.cursor].Name)) + "\n")
 	case m.confirm == confirmReboot && m.cursor < len(m.guests):
-		sb.WriteString(stylePaused.Render(fmt.Sprintf("  Reboot %q? [Y/n]", m.guests[m.cursor].Name)) + "\n")
+		sb.WriteString(stylePaused.Render(fmt.Sprintf("  Reboot %q? [y/N]", m.guests[m.cursor].Name)) + "\n")
 	case m.fetchingIP:
 		sb.WriteString("  " + m.spinner.View() + " looking up IP...\n")
 	case m.acting:
@@ -513,4 +506,8 @@ func (m GuestsModel) View() string {
 	}
 	sb.WriteString("\n  " + guestHelpStr() + "\n")
 	return sb.String()
+}
+
+func (m GuestsModel) capturesKeys() bool {
+	return m.confirm != confirmNone || m.bulkConfirm != "" || m.destroyConfirm
 }

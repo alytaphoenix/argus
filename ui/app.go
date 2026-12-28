@@ -13,6 +13,8 @@ import (
 	"github.com/alytaphoenix/argus/api"
 	"github.com/alytaphoenix/argus/config"
 	"github.com/alytaphoenix/argus/db"
+	gkr "github.com/alytaphoenix/argus/keyring"
+	"github.com/alytaphoenix/argus/maintenance"
 )
 
 type screenID int
@@ -99,49 +101,80 @@ type App struct {
 	// alert route delivery: track last-seen counts to detect new events
 	lastCSBanCount     int // -1 = not yet loaded
 	lastWazuhHighCount int // -1 = not yet loaded
+
+	// navigation (Stage 2): section models are constructed on first visit
+	// and then preserved, so switching sections no longer discards screen
+	// state (cursor, filters, loaded data).
+	initialized map[screenID]bool
+	// navStack is the back-stack for esc/b: drill-down navigation pushes,
+	// back pops. Lateral moves (tab cycling, palette jumps) do not push.
+	navStack []screenID
+	// palette is the ctrl+p section jump palette.
+	palette PaletteModel
 }
 
-func NewApp(client *api.Client, saltClient *api.SaltClient, nomadClient *api.NomadClient,
-	promClient *api.PrometheusClient, lokiClient *api.LokiClient,
-	dnsClient *api.TechnitiumClient, caClient *api.StepCAClient,
-	claudeClient *api.ClaudeClient, matchboxClient *api.MatchboxClient,
-	csClient *api.CrowdSecClient, wazuhClient *api.WazuhClient,
-	trueNASClient *api.TrueNASClient, plexClient *api.PlexClient, haClient *api.HAClient,
-	hermesClient *api.HermesClient,
-	sshUser, sshPassword string, defaults config.DefaultsConfig, cfg config.Config, database *db.DB,
-	guidedSetup bool) App {
+// Deps bundles everything the root App model needs. It replaces NewApp's
+// former 21 positional parameters, so adding an integration is a one-line
+// field addition instead of editing two parameter lists in lockstep.
+type Deps struct {
+	Client        *api.Client
+	Salt          *api.SaltClient
+	Nomad         *api.NomadClient
+	Prometheus    *api.PrometheusClient
+	Loki          *api.LokiClient
+	DNS           *api.TechnitiumClient
+	StepCA        *api.StepCAClient
+	Claude        *api.ClaudeClient
+	Matchbox      *api.MatchboxClient
+	CrowdSec      *api.CrowdSecClient
+	Wazuh         *api.WazuhClient
+	TrueNAS       *api.TrueNASClient
+	Plex          *api.PlexClient
+	HomeAssistant *api.HAClient
+	Hermes        *api.HermesClient
+	SSHUser       string
+	SSHPassword   string
+	Defaults      config.DefaultsConfig
+	Config        config.Config
+	Database      *db.DB
+	GuidedSetup   bool
+}
+
+func NewApp(d Deps) App {
 	a := App{
-		client:             client,
-		saltClient:         saltClient,
-		nomadClient:        nomadClient,
-		promClient:         promClient,
-		lokiClient:         lokiClient,
-		dnsClient:          dnsClient,
-		caClient:           caClient,
-		claudeClient:       claudeClient,
-		matchboxClient:     matchboxClient,
-		csClient:           csClient,
-		wazuhClient:        wazuhClient,
-		trueNASClient:      trueNASClient,
-		plexClient:         plexClient,
-		haClient:           haClient,
-		hermesClient:       hermesClient,
-		database:           database,
-		sshUser:            sshUser,
-		sshPassword:        sshPassword,
-		defaults:           defaults,
-		cfg:                cfg,
+		client:             d.Client,
+		saltClient:         d.Salt,
+		nomadClient:        d.Nomad,
+		promClient:         d.Prometheus,
+		lokiClient:         d.Loki,
+		dnsClient:          d.DNS,
+		caClient:           d.StepCA,
+		claudeClient:       d.Claude,
+		matchboxClient:     d.Matchbox,
+		csClient:           d.CrowdSec,
+		wazuhClient:        d.Wazuh,
+		trueNASClient:      d.TrueNAS,
+		plexClient:         d.Plex,
+		haClient:           d.HomeAssistant,
+		hermesClient:       d.Hermes,
+		database:           d.Database,
+		sshUser:            d.SSHUser,
+		sshPassword:        d.SSHPassword,
+		defaults:           d.Defaults,
+		cfg:                d.Config,
 		lastCSBanCount:     -1,
 		lastWazuhHighCount: -1,
-		nodes:              NewNodesModel(client, saltClient != nil, nomadClient != nil, database),
+		nodes:              NewNodesModel(d.Client, d.Salt != nil, d.Nomad != nil, d.Database),
 		// Constructed eagerly so FireMatchingRoutes has the stored routes even
 		// when the Alerts screen has never been opened.
-		alertRoutes:   NewAlertRoutesModel(database),
-		claudeOverlay: NewClaudeOverlay(claudeClient),
+		alertRoutes:   NewAlertRoutesModel(d.Database),
+		claudeOverlay: NewClaudeOverlay(d.Claude),
+		initialized:   map[screenID]bool{screenNodes: true, screenAlertRoutes: true},
+		palette:       NewPaletteModel(),
 	}
 	a.loadAppSettings()
 
-	if guidedSetup {
+	if d.GuidedSetup {
 		// Drop straight into the Bootstrap tab after first-run Proxmox setup so
 		// the rest of the homelab (Salt, DNS, certs, TrueNAS, Plex, ...) gets
 		// walked through instead of leaving it to manual discovery.
@@ -150,6 +183,7 @@ func NewApp(client *api.Client, saltClient *api.SaltClient, nomadClient *api.Nom
 			a.dnsClient, a.caClient, a.plexClient, a.client)
 		a.orch.tab = orchTabBootstrap
 		a.orch.notice = "Welcome to argus — let's finish setting up your homelab. Checking service status..."
+		a.initialized[screenOrchestrate] = true
 	}
 
 	return a
@@ -213,7 +247,7 @@ func (a App) runDueSchedulesCmd() tea.Cmd {
 			if err != nil {
 				continue
 			}
-			last = runMaintenance(client, salt, database, runID, nodeOrder, tf, s.HAAware)
+			last = maintenance.Run(client, salt, database, runID, nodeOrder, tf, s.HAAware)
 		}
 		return last
 	}
@@ -256,29 +290,17 @@ func (a App) checkMediaStatusCmd() tea.Cmd {
 	}
 }
 
+// sectionRoots returns every top-level section in stable tab order. All
+// sections are always present — unconfigured integrations (Salt, Nomad)
+// show an inline "not configured" state instead of disappearing, so tab
+// positions never shift under the user's muscle memory.
 func (a App) sectionRoots() []screenID {
-	roots := []screenID{screenNodes}
-	if a.saltClient != nil {
-		roots = append(roots, screenSalt)
+	return []screenID{
+		screenNodes, screenSalt, screenOrchestrate, screenBootstrap, screenNomad,
+		screenProfiles, screenMetrics, screenServices, screenPXE, screenSecurity,
+		screenMaintenance, screenPlex, screenRunbooks, screenAlertRoutes,
+		screenLifecycle, screenSettings, screenCredentials,
 	}
-	roots = append(roots, screenOrchestrate)
-	roots = append(roots, screenBootstrap)
-	if a.nomadClient != nil {
-		roots = append(roots, screenNomad)
-	}
-	roots = append(roots, screenProfiles)
-	roots = append(roots, screenMetrics)
-	roots = append(roots, screenServices)
-	roots = append(roots, screenPXE)
-	roots = append(roots, screenSecurity)
-	roots = append(roots, screenMaintenance)
-	roots = append(roots, screenPlex)
-	roots = append(roots, screenRunbooks)
-	roots = append(roots, screenAlertRoutes)
-	roots = append(roots, screenLifecycle)
-	roots = append(roots, screenSettings)
-	roots = append(roots, screenCredentials)
-	return roots
 }
 
 func sectionOf(s screenID) screenID {
@@ -297,151 +319,192 @@ func sectionOf(s screenID) screenID {
 // screenCapturesTab reports whether the active screen has a form or text
 // input open that uses tab for field navigation, in which case tab must not
 // switch sections.
+// screenCapturesTab reports whether the active screen has a form, dialog,
+// or text input open that owns the keyboard, in which case global keys
+// (tab, ctrl+p, ctrl+a, ctrl+c, H) must not fire. The logic lives in each
+// screen's own capturesKeys() method — this function only dispatches, so
+// adding a form field to a screen never requires editing app.go.
 func (a App) screenCapturesTab() bool {
 	switch a.screen {
 	case screenOrchestrate:
-		// Any open dialog/form owns tab: it must not be possible to navigate
-		// away from a confirmation (leaving it half-answered) or to steal tab
-		// from a field that uses it to move focus.
-		return a.orch.form != nil || a.orch.provisionForm != nil ||
-			a.orch.provisionConfirm != nil || a.orch.bsvcActionDialog != nil ||
-			a.orch.confirm != nil
+		return a.orch.capturesKeys()
 	case screenBootstrap:
-		return a.bootstrap.confirm || a.bootstrap.applying
+		return a.bootstrap.capturesKeys()
 	case screenProvision:
-		// The whole provisioning screen is a multi-field form; tab always
-		// means "next field" here.
-		return true
+		return a.provision.capturesKeys()
 	case screenResize:
-		return a.resize.editMode || a.resize.diskMode || a.resize.confirmKind != confirmResizeNone
+		return a.resize.capturesKeys()
 	case screenGuests:
-		return a.guests.confirm != confirmNone || a.guests.bulkConfirm != ""
+		return a.guests.capturesKeys()
 	case screenDetail:
-		return a.detail.confirm != confirmNone
+		return a.detail.capturesKeys()
+	case screenSalt:
+		return a.salt.capturesKeys()
+	case screenSaltDetail:
+		return a.saltDetail.capturesKeys()
+	case screenNomad:
+		return a.nomad.capturesKeys()
+	case screenPlex:
+		return a.plex.capturesKeys()
 	case screenProfiles:
-		return a.profiles.editing != editNone || a.profiles.confirmDelete
+		return a.profiles.capturesKeys()
 	case screenCredentials:
-		// Paste dialogs, confirmations and in-flight key work all own tab:
-		// leaving them mid-operation would abandon a half-answered prompt.
-		return a.credentials.editing || a.credentials.confirmDelete || a.credentials.vmKeySaving
+		return a.credentials.capturesKeys()
 	case screenMetrics:
-		return a.metrics.customActive || a.metrics.lokiActive
+		return a.metrics.capturesKeys()
 	case screenServices:
-		return a.services.addingSvc || a.services.addingDNS || a.services.pickingTemplate ||
-			a.services.dialog != svcDialogNone || a.services.dnsConfirmDelete
+		return a.services.capturesKeys()
 	case screenPXE:
-		return a.pxe.capturesTab()
+		return a.pxe.capturesKeys()
 	case screenSecurity:
-		return a.security.scanEditing || a.security.cveEditing || a.security.scanConfirm
+		return a.security.capturesKeys()
 	case screenSettings:
-		return a.settings.editing
+		return a.settings.capturesKeys()
 	case screenMaintenance:
-		return (a.maintenance.tab == maintTabConfigure && a.maintenance.wizardStep == maintWizardSchedule) ||
-			a.maintenance.confirmText != ""
+		return a.maintenance.capturesKeys()
 	case screenRunbooks:
-		return a.runbooks.editing || a.runbooks.confirm != rbConfirmNone
+		return a.runbooks.capturesKeys()
 	case screenAlertRoutes:
-		return a.alertRoutes.editing || a.alertRoutes.confirmDelete
+		return a.alertRoutes.capturesKeys()
 	case screenLifecycle:
-		return a.lifecycle.editing || a.lifecycle.confirmDelete
+		return a.lifecycle.capturesKeys()
 	}
 	return false
 }
 
-func (a App) switchSection(next screenID) (App, tea.Cmd) {
-	switch next {
-	case screenSalt:
-		if a.saltClient != nil {
-			a.screen = screenSalt
-			a.salt = NewSaltModel(a.saltClient)
-			a.salt.width, a.salt.height = a.width, a.height
-			return a, a.salt.Init()
+// paletteEntries builds the ctrl+p jump list in stable section order,
+// annotating integrations that are not configured yet.
+func (a App) paletteEntries() []paletteEntry {
+	hint := func(configured bool) string {
+		if configured {
+			return ""
 		}
-	case screenOrchestrate:
-		a.screen = screenOrchestrate
-		a.orch = NewOrchestrateModel(a.saltClient, a.database, a.cfg.Salt, a.trueNASClient, a.hermesClient, a.cfg,
-			a.dnsClient, a.caClient, a.plexClient, a.client)
-		a.orch.width, a.orch.height = a.width, a.height
-		return a, a.orch.Init()
-	case screenBootstrap:
-		a.screen = screenBootstrap
-		a.bootstrap = NewBootstrapModel(a.client, a.saltClient, a.database, a.cfg, a.sshPassword)
-		a.bootstrap.width, a.bootstrap.height = a.width, a.height
-		return a, a.bootstrap.Init()
-	case screenNomad:
-		if a.nomadClient != nil {
-			a.screen = screenNomad
+		return "not configured"
+	}
+	return []paletteEntry{
+		{label: "Proxmox — nodes & guests", screen: screenNodes},
+		{label: "Salt — minions", screen: screenSalt, hint: hint(a.saltClient != nil)},
+		{label: "Orch — keys, pending, pillar, bootstrap", screen: screenOrchestrate},
+		{label: "Platform — bootstrap installer and formulas", screen: screenBootstrap},
+		{label: "Nomad — jobs", screen: screenNomad, hint: hint(a.nomadClient != nil)},
+		{label: "Profiles — cloud-init & salt", screen: screenProfiles},
+		{label: "Metrics — Prometheus, history, Loki", screen: screenMetrics},
+		{label: "Services — health, DNS, certs, TrueNAS, HA", screen: screenServices},
+		{label: "PXE — Matchbox profiles & spawn", screen: screenPXE},
+		{label: "Security — CrowdSec, Wazuh, scans", screen: screenSecurity},
+		{label: "Maintenance — runs & schedules", screen: screenMaintenance},
+		{label: "Plex — libraries & servarr", screen: screenPlex},
+		{label: "Runbooks", screen: screenRunbooks},
+		{label: "Alerts — alert routes", screen: screenAlertRoutes},
+		{label: "Lifecycle — VM policies", screen: screenLifecycle},
+		{label: "Settings", screen: screenSettings},
+		{label: "Keys — credentials", screen: screenCredentials},
+	}
+}
+
+// navigate sets the active screen. When push is true (drill-down), the
+// current screen is pushed onto the back-stack so esc/b returns to it.
+// Lateral moves (tab cycling, palette jumps, shortcut jumps) pass push=false.
+func (a *App) navigate(to screenID, push bool) {
+	if push && a.screen != to {
+		a.navStack = append(a.navStack, a.screen)
+		if len(a.navStack) > 32 {
+			a.navStack = a.navStack[len(a.navStack)-32:]
+		}
+	}
+	a.screen = to
+}
+
+// switchSection moves to a section root. The section's model is constructed
+// on FIRST visit only; afterwards the model — and all its state (cursor,
+// filters, loaded data, open tabs) — is preserved across section switches.
+// Init commands run only on first construction. Unconfigured integrations
+// (Salt, Nomad) still get their screen, showing a "not configured" state.
+func (a App) switchSection(next screenID) (App, tea.Cmd) {
+	if a.initialized == nil {
+		a.initialized = map[screenID]bool{}
+	}
+	first := !a.initialized[next]
+	var cmd tea.Cmd
+	if first {
+		switch next {
+		case screenSalt:
+			a.salt = NewSaltModel(a.saltClient, a.cfg)
+			a.salt.width, a.salt.height = a.width, a.height
+			if a.saltClient != nil {
+				cmd = a.salt.Init()
+			}
+		case screenOrchestrate:
+			a.orch = NewOrchestrateModel(a.saltClient, a.database, a.cfg.Salt, a.trueNASClient, a.hermesClient, a.cfg,
+				a.dnsClient, a.caClient, a.plexClient, a.client)
+			a.orch.width, a.orch.height = a.width, a.height
+			cmd = a.orch.Init()
+		case screenBootstrap:
+			a.bootstrap = NewBootstrapModel(a.client, a.saltClient, a.database, a.cfg, a.sshPassword)
+			a.bootstrap.width, a.bootstrap.height = a.width, a.height
+			cmd = a.bootstrap.Init()
+		case screenNomad:
 			a.nomad = NewNomadModel(a.nomadClient, a.database)
 			a.nomad.width, a.nomad.height = a.width, a.height
-			return a, a.nomad.Init()
+			if a.nomadClient != nil {
+				cmd = a.nomad.Init()
+			}
+		case screenCredentials:
+			a.credentials = NewCredentialsModel(a.database, a.cfg)
+			a.credentials.width, a.credentials.height = a.width, a.height
+			cmd = a.credentials.Init()
+		case screenProfiles:
+			a.profiles = NewProfilesModel(a.database)
+			a.profiles.width, a.profiles.height = a.width, a.height
+			cmd = a.profiles.Init()
+		case screenMetrics:
+			a.metrics = NewMetricsModel(a.database, a.promClient, a.lokiClient, a.cfg)
+			a.metrics.width, a.metrics.height = a.width, a.height
+			cmd = a.metrics.Init()
+		case screenServices:
+			a.services = NewServicesModel(a.dnsClient, a.caClient, a.trueNASClient, a.haClient, a.database, a.cfg, a.appSettings, a.saltClient)
+			a.services.width, a.services.height = a.width, a.height
+			cmd = a.services.Init()
+		case screenPXE:
+			a.pxe = NewPXEModel(a.matchboxClient, a.client, a.database)
+			a.pxe.width, a.pxe.height = a.width, a.height
+			cmd = a.pxe.Init()
+		case screenSecurity:
+			a.security = NewSecurityModel(a.csClient, a.wazuhClient, a.client, a.database, a.appSettings)
+			a.security.width, a.security.height = a.width, a.height
+			cmd = a.security.Init()
+		case screenSettings:
+			a.settings = NewSettingsModel(a.database)
+			a.settings.width, a.settings.height = a.width, a.height
+			cmd = a.settings.Init()
+		case screenMaintenance:
+			a.maintenance = NewMaintenanceModel(a.client, a.saltClient, a.database)
+			a.maintenance.width, a.maintenance.height = a.width, a.height
+			cmd = a.maintenance.Init()
+		case screenPlex:
+			a.plex = NewPlexModel(a.plexClient, a.client, a.trueNASClient, a.database, a.cfg)
+			a.plex.width, a.plex.height = a.width, a.height
+			cmd = a.plex.Init()
+		case screenRunbooks:
+			a.runbooks = NewRunbooksModel(a.database, a.saltClient)
+			a.runbooks.width, a.runbooks.height = a.width, a.height
+			cmd = a.runbooks.Init()
+		case screenAlertRoutes:
+			// constructed eagerly in NewApp so FireMatchingRoutes always
+			// has the stored routes.
+		case screenLifecycle:
+			a.lifecycle = NewLifecycleModel(a.database, a.client)
+			a.lifecycle.width, a.lifecycle.height = a.width, a.height
+			cmd = a.lifecycle.Init()
+		case screenNodes:
+			a.nodes = NewNodesModel(a.client, a.saltClient != nil, a.nomadClient != nil, a.database)
+			a.nodes.width, a.nodes.height = a.width, a.height
+			cmd = a.nodes.Init()
 		}
-	case screenCredentials:
-		a.screen = screenCredentials
-		a.credentials = NewCredentialsModel(a.database, a.cfg)
-		a.credentials.width, a.credentials.height = a.width, a.height
-		return a, a.credentials.Init()
-	case screenProfiles:
-		a.screen = screenProfiles
-		a.profiles = NewProfilesModel(a.database)
-		a.profiles.width, a.profiles.height = a.width, a.height
-		return a, a.profiles.Init()
-	case screenMetrics:
-		a.screen = screenMetrics
-		a.metrics = NewMetricsModel(a.database, a.promClient, a.lokiClient, a.cfg)
-		a.metrics.width, a.metrics.height = a.width, a.height
-		return a, a.metrics.Init()
-	case screenServices:
-		a.screen = screenServices
-		a.services = NewServicesModel(a.dnsClient, a.caClient, a.trueNASClient, a.haClient, a.database, a.cfg, a.appSettings, a.saltClient)
-		a.services.width, a.services.height = a.width, a.height
-		return a, a.services.Init()
-	case screenPXE:
-		a.screen = screenPXE
-		a.pxe = NewPXEModel(a.matchboxClient, a.client, a.database)
-		a.pxe.width, a.pxe.height = a.width, a.height
-		return a, a.pxe.Init()
-	case screenSecurity:
-		a.screen = screenSecurity
-		a.security = NewSecurityModel(a.csClient, a.wazuhClient, a.client, a.database, a.appSettings)
-		a.security.width, a.security.height = a.width, a.height
-		return a, a.security.Init()
-	case screenSettings:
-		a.screen = screenSettings
-		a.settings = NewSettingsModel(a.database)
-		a.settings.width, a.settings.height = a.width, a.height
-		return a, a.settings.Init()
-	case screenMaintenance:
-		a.screen = screenMaintenance
-		a.maintenance = NewMaintenanceModel(a.client, a.saltClient, a.database)
-		a.maintenance.width, a.maintenance.height = a.width, a.height
-		return a, a.maintenance.Init()
-	case screenPlex:
-		a.screen = screenPlex
-		a.plex = NewPlexModel(a.plexClient, a.client, a.trueNASClient, a.database, a.cfg)
-		a.plex.width, a.plex.height = a.width, a.height
-		return a, a.plex.Init()
-	case screenRunbooks:
-		a.screen = screenRunbooks
-		a.runbooks = NewRunbooksModel(a.database, a.saltClient)
-		a.runbooks.width, a.runbooks.height = a.width, a.height
-		return a, a.runbooks.Init()
-	case screenAlertRoutes:
-		a.screen = screenAlertRoutes
-		a.alertRoutes = NewAlertRoutesModel(a.database)
-		a.alertRoutes.width, a.alertRoutes.height = a.width, a.height
-		return a, a.alertRoutes.Init()
-	case screenLifecycle:
-		a.screen = screenLifecycle
-		a.lifecycle = NewLifecycleModel(a.database, a.client)
-		a.lifecycle.width, a.lifecycle.height = a.width, a.height
-		return a, a.lifecycle.Init()
-	case screenNodes:
-		a.screen = screenNodes
-		a.nodes = NewNodesModel(a.client, a.saltClient != nil, a.nomadClient != nil, a.database)
-		a.nodes.width, a.nodes.height = a.width, a.height
-		return a, a.nodes.Init()
+		a.initialized[next] = true
 	}
-	return a, nil
+	a.navigate(next, false)
+	return a, cmd
 }
 
 func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -492,13 +555,13 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case nodeSelectedMsg:
-		a.screen = screenGuests
+		a.navigate(screenGuests, true)
 		a.guests = NewGuestsModel(a.client, msg.node, a.sshUser, a.sshPassword, a.database)
 		a.guests.width, a.guests.height = a.width, a.height
 		return a, a.guests.Init()
 
 	case guestSelectedMsg:
-		a.screen = screenDetail
+		a.navigate(screenDetail, true)
 		a.detail = NewDetailModel(a.client, a.saltClient, msg.guest, a.sshUser, a.sshPassword, a.defaults.BackupStorage)
 		a.detail.width, a.detail.height = a.width, a.height
 		return a, a.detail.Init()
@@ -545,22 +608,61 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.orch.checkSvcCmd(msg.id)
 
 	case minionSelectedMsg:
-		a.screen = screenSaltDetail
+		a.navigate(screenSaltDetail, true)
 		a.saltDetail = NewSaltDetailModel(a.saltClient, msg.minion, a.database)
 		a.saltDetail.width, a.saltDetail.height = a.width, a.height
 		return a, a.saltDetail.Init()
+
+	case saltSetupDoneMsg:
+		// Guided Salt setup succeeded: config file + Keychain are
+		// written. Rebuild the salt client and refresh every model
+		// holding one so the whole stack picks up the new connection.
+		if a.initialized == nil {
+			a.initialized = map[screenID]bool{}
+		}
+		a.cfg = msg.updatedCfg
+		gkr.Overlay(&a.cfg.Salt.Password, gkr.KeySaltPassword)
+		if sc, err := api.NewSaltClient(a.cfg.Salt); err == nil {
+			a.saltClient = sc
+		}
+		// Salt screen: recreate immediately (we navigate there).
+		a.salt = NewSaltModel(a.saltClient, a.cfg)
+		a.salt.width, a.salt.height = a.width, a.height
+		a.initialized[screenSalt] = true
+		// Orch keeps its checklist state — reload clients in place.
+		a.orch = a.orch.ReloadConfig(a.cfg, a.saltClient, nil, nil, nil, nil)
+		// Models with heavy cached state are recreated on next visit.
+		delete(a.initialized, screenMaintenance)
+		delete(a.initialized, screenBootstrap)
+		delete(a.initialized, screenServices)
+		a.navigate(screenSalt, false)
+		return a, a.salt.Init()
+
+	case hermesSetupDoneMsg:
+		// Guided Hermes setup succeeded: config + Keychain written.
+		// Rebuild the client and refresh the Orch model in place.
+		a.cfg = msg.updatedCfg
+		gkr.Overlay(&a.cfg.Hermes.APIKey, gkr.KeyHermesAPIKey)
+		var newHermes *api.HermesClient
+		if a.cfg.Hermes.URL != "" {
+			newHermes = api.NewHermesClient(a.cfg.Hermes.URL, a.cfg.Hermes.APIKey, a.cfg.Hermes.Insecure)
+			a.hermesClient = newHermes
+		}
+		a.orch = a.orch.ReloadConfig(a.cfg, nil, nil, nil, nil, newHermes)
+		// Re-check the hermes service so the checklist reflects the new config.
+		return a, a.orch.checkSvcCmd("hermes")
 
 	case openNomadMsg:
 		return a.switchSection(screenNomad)
 
 	case nomadJobSelectedMsg:
-		a.screen = screenNomadDetail
+		a.navigate(screenNomadDetail, true)
 		a.nomadDetail = NewNomadDetailModel(a.nomadClient, msg.job, a.database)
 		a.nomadDetail.width, a.nomadDetail.height = a.width, a.height
 		return a, a.nomadDetail.Init()
 
 	case openProvisionMsg:
-		a.screen = screenProvision
+		a.navigate(screenProvision, true)
 		a.provision = NewProvisionModel(a.client, msg.node, a.defaults, a.database, a.dnsClient, a.cfg.Globals.Domain)
 		a.provision.width, a.provision.height = a.width, a.height
 		return a, a.provision.Init()
@@ -620,7 +722,7 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// the user happens to revisit the screen and press R.
 		var maintCmd tea.Cmd
 		a.maintenance, maintCmd = a.maintenance.Update(msg)
-		if msg.err != nil {
+		if msg.Err != nil {
 			fireCmd := a.alertRoutes.FireMatchingRoutes("maintenance", "high")
 			return a, tea.Batch(maintCmd, fireCmd)
 		}
@@ -696,12 +798,26 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.services.appSettings = a.appSettings
 
 	case openResizeMsg:
-		a.screen = screenResize
+		a.navigate(screenResize, true)
 		a.resize = NewResizeModel(a.client, a.claudeClient, msg.node, msg.guests, a.database)
 		a.resize.width, a.resize.height = a.width, a.height
 		return a, a.resize.Init()
 
+	case paletteJumpMsg:
+		// Section chosen in the ctrl+p palette (the palette closes itself).
+		return a.switchSection(msg.screen)
+
 	case backMsg:
+		// Pop the back-stack first: drill-down navigation (nodes → guests →
+		// detail, minion → detail, …) pushes, so esc/b returns to where the
+		// user actually came from instead of always dumping to Nodes.
+		if n := len(a.navStack); n > 0 {
+			prev := a.navStack[n-1]
+			a.navStack = a.navStack[:n-1]
+			a.screen = prev
+			return a, nil
+		}
+		// Fallback when the stack is empty (e.g. straight after launch).
 		switch a.screen {
 		case screenGuests, screenSalt, screenOrchestrate, screenBootstrap, screenNomad, screenCredentials, screenProfiles,
 			screenMetrics, screenServices, screenPXE, screenSecurity, screenSettings,
@@ -721,11 +837,31 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case tea.KeyMsg:
-		if msg.String() == "ctrl+c" {
+		// The section palette owns the keyboard while open.
+		if a.palette.visible {
+			if msg.String() == "ctrl+c" {
+				return a, tea.Quit
+			}
+			var pCmd tea.Cmd
+			a.palette, pCmd = a.palette.Update(msg)
+			return a, pCmd
+		}
+		// Global keys must not fire while a form, dialog, or text input owns
+		// the keyboard: ctrl+a is emacs start-of-line in every text field,
+		// and ctrl+c mid-form would discard everything entered so far.
+		capturesKeys := a.screenCapturesTab()
+		if msg.String() == "ctrl+c" && !capturesKeys {
 			return a, tea.Quit
 		}
+		// ctrl+p opens the section palette: direct jump to any of the
+		// sections instead of tab-cycling through all of them.
+		if msg.String() == "ctrl+p" && !capturesKeys {
+			var pCmd tea.Cmd
+			a.palette, pCmd = a.palette.Open(a.paletteEntries())
+			return a, pCmd
+		}
 		// Global Claude overlay toggle
-		if msg.String() == "ctrl+a" && a.claudeClient != nil {
+		if msg.String() == "ctrl+a" && a.claudeClient != nil && !capturesKeys {
 			if a.claudeOverlay.visible {
 				a.claudeOverlay = a.claudeOverlay.Close()
 			} else {
@@ -843,38 +979,42 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (a App) tabBar() string {
 	type tabEntry struct {
-		label  string
-		screen screenID
+		label        string
+		screen       screenID
+		unconfigured bool
 	}
-	entries := []tabEntry{{"Proxmox", screenNodes}}
-	if a.saltClient != nil {
-		entries = append(entries, tabEntry{"Salt", screenSalt})
+	// Stable order, always all sections: unconfigured integrations render
+	// dimmed instead of disappearing, so tab positions never shift.
+	entries := []tabEntry{
+		{"Proxmox", screenNodes, false},
+		{"Salt", screenSalt, a.saltClient == nil},
+		{"Orch", screenOrchestrate, false},
+		{"Platform", screenBootstrap, false},
+		{"Nomad", screenNomad, a.nomadClient == nil},
+		{"Profiles", screenProfiles, false},
+		{"Metrics", screenMetrics, false},
+		{"Services", screenServices, false},
+		{"PXE", screenPXE, false},
+		{"Security", screenSecurity, false},
+		{"Maintenance", screenMaintenance, false},
+		{"Plex", screenPlex, false},
+		{"Runbooks", screenRunbooks, false},
+		{"Alerts", screenAlertRoutes, false},
+		{"Lifecycle", screenLifecycle, false},
+		{"Settings", screenSettings, false},
+		{"Keys", screenCredentials, false},
 	}
-	entries = append(entries, tabEntry{"Orch", screenOrchestrate})
-	entries = append(entries, tabEntry{"Bootstrap", screenBootstrap})
-	if a.nomadClient != nil {
-		entries = append(entries, tabEntry{"Nomad", screenNomad})
-	}
-	entries = append(entries, tabEntry{"Profiles", screenProfiles})
-	entries = append(entries, tabEntry{"Metrics", screenMetrics})
-	entries = append(entries, tabEntry{"Services", screenServices})
-	entries = append(entries, tabEntry{"PXE", screenPXE})
-	entries = append(entries, tabEntry{"Security", screenSecurity})
-	entries = append(entries, tabEntry{"Maintenance", screenMaintenance})
-	entries = append(entries, tabEntry{"Plex", screenPlex})
-	entries = append(entries, tabEntry{"Runbooks", screenRunbooks})
-	entries = append(entries, tabEntry{"Alerts", screenAlertRoutes})
-	entries = append(entries, tabEntry{"Lifecycle", screenLifecycle})
-	entries = append(entries, tabEntry{"Settings", screenSettings})
-	entries = append(entries, tabEntry{"Keys", screenCredentials})
 
 	cur := sectionOf(a.screen)
 	var parts []string
 	for _, t := range entries {
 		label := " " + t.label + " "
-		if t.screen == cur {
+		switch {
+		case t.screen == cur:
 			parts = append(parts, styleTabActive.Render("▸"+label))
-		} else {
+		case t.unconfigured:
+			parts = append(parts, styleDim.Render(" "+label))
+		default:
 			parts = append(parts, styleTabInactive.Render(" "+label))
 		}
 	}
@@ -896,7 +1036,7 @@ func (a App) tabBar() string {
 		line += p
 		lineW += w
 	}
-	hint := styleDim.Render(" tab/shift+tab  H help")
+	hint := styleDim.Render(" tab/shift+tab sections · ctrl+p jump · H help")
 	if lineW+2+lipgloss.Width(hint) <= maxw {
 		line += "  " + hint
 	}
@@ -904,93 +1044,26 @@ func (a App) tabBar() string {
 	return strings.Join(lines, "\n") + "\n" + styleDim.Render(strings.Repeat("─", maxw)) + "\n"
 }
 
-// helpLines returns the global and screen-specific key bindings shown by the
-// H help overlay. It is intentionally concise: the per-screen footer already
-// carries the most common action hints.
+// helpLines returns the key bindings shown by the H help overlay. Global
+// bindings come first, then the screen-specific entries from screenHelp
+// (ui/help.go) — the single source of truth, keyed by the actual screen so
+// drill-down screens get their own help. Conditional entries (Salt/Nomad
+// shortcuts, Claude) are appended only when the integration is configured.
 func (a App) helpLines() []string {
-	lines := []string{
-		"tab / shift+tab   switch section",
-		"H                 close help",
-		"q / ctrl+c        quit",
-	}
-	switch sectionOf(a.screen) {
-	case screenNodes:
-		lines = append(lines,
-			"enter             open node guests",
-			"p                 cloud-init / salt profiles",
-			"?                 credentials (Keys screen)",
-			"R                 refresh nodes",
-		)
+	lines := formatHelpEntries(globalHelp)
+	lines = append(lines, fmt.Sprintf("%-18s%s", "H / q / ? / esc", "close this help"))
+	lines = append(lines, formatHelpEntries(screenHelp[a.screen])...)
+	if a.screen == screenNodes {
 		if a.saltClient != nil {
-			lines = append(lines, "m                 salt minions")
+			lines = append(lines, fmt.Sprintf("%-18s%s", "m", "salt minions"))
 		}
 		if a.nomadClient != nil {
-			lines = append(lines, "n                 nomad jobs")
+			lines = append(lines, fmt.Sprintf("%-18s%s", "n", "nomad jobs"))
 		}
-	case screenGuests:
-		lines = append(lines,
-			"enter             guest detail",
-			"space             select / deselect",
-			"s / S / r         start / stop / reboot selected",
-			"t                 ssh to selected guest",
-			"c                 provision a new VM",
-			"z                 right-size recommendations",
-			"R                 refresh",
-		)
-	case screenDetail:
-		lines = append(lines,
-			"s / S / r         start / stop / reboot",
-			"t                 ssh",
-			"R                 refresh",
-		)
-	case screenSalt:
-		lines = append(lines, "enter             minion detail", "a                 apply highstate", "R refresh")
-	case screenSaltDetail:
-		lines = append(lines, "a / A             highstate / custom state", "p                 pick saved salt profile")
-	case screenOrchestrate:
-		lines = append(lines,
-			"←/→ or h/l        Keys / Pending / Pillar / Bootstrap",
-			"a / r             accept / reject pending key",
-			"enter             act on selected item",
-			"x                 bootstrap: check all services",
-			"P                 bootstrap: provision all missing",
-			"s                 bootstrap: skip / apply pending VM",
-		)
-	case screenProvision:
-		lines = append(lines,
-			"tab / ↓           next field",
-			"shift+tab / ↑     previous field",
-			"enter             next field, or submit on the last field",
-			"ctrl+s            submit",
-			"ctrl+L            load cloud-init profile by name",
-			"esc               cancel",
-		)
-	case screenResize:
-		lines = append(lines,
-			"r / e / d         apply recommended / custom / disk resize",
-			"A                 apply all recommendations",
-			"?                 ask Claude for an explanation",
-			"tab / ↑↓          move between fields in a form",
-		)
-	case screenBootstrap:
-		lines = append(lines,
-			"x / r             inspect platform + registry",
-			"space             select formula",
-			"a / A             apply selected / baseline",
-			"f                 filter installable formulas",
-		)
-	case screenMaintenance:
-		lines = append(lines, "tabs               runs / schedules / configure", "r                 run selected schedule now")
-	case screenServices:
-		lines = append(lines, "←/→ or h/l        switch services tab", "n                 add service / DNS record where available")
-	case screenSecurity:
-		lines = append(lines, "r                 rescan ports", "u                 unban selected CrowdSec decision")
-	case screenSettings:
-		lines = append(lines, "enter             edit selected setting", "space toggle booleans")
-	case screenCredentials:
-		lines = append(lines, "enter             edit selected credential", "d                 delete per-node credential")
 	}
-	lines = append(lines, "ctrl+a            ask Claude about the current screen")
+	if a.claudeClient != nil {
+		lines = append(lines, fmt.Sprintf("%-18s%s", "ctrl+a", "ask Claude about the current screen"))
+	}
 	return lines
 }
 
@@ -1056,6 +1129,9 @@ func (a App) View() string {
 		}
 		view = a.tabBar() + renderHelpOverlay("argus — key bindings", a.helpLines(), w, a.height)
 	}
+	if a.palette.visible {
+		view = a.tabBar() + "\n" + a.palette.View(a.width, a.height)
+	}
 	if a.claudeOverlay.visible {
 		view = a.claudeOverlay.renderOver(view, a.width, a.height)
 	}
@@ -1078,9 +1154,9 @@ func (a App) mediaBadgeBanner() string {
 		if a.mediaBadgePlex == nil {
 			parts = append(parts, styleDim.Render("● Plex …"))
 		} else if *a.mediaBadgePlex {
-			parts = append(parts, lipgloss.NewStyle().Foreground(colorGreen).Render("● Plex"))
+			parts = append(parts, styleRunning.Render("● Plex"))
 		} else {
-			parts = append(parts, lipgloss.NewStyle().Foreground(colorRed).Render("● Plex"))
+			parts = append(parts, styleStopped.Render("● Plex"))
 		}
 	}
 
@@ -1088,13 +1164,13 @@ func (a App) mediaBadgeBanner() string {
 	for _, svc := range a.mediaBadgeServices {
 		name := svc.AppName
 		if svc.Online {
-			badge := lipgloss.NewStyle().Foreground(colorGreen).Render("● " + name)
+			badge := styleRunning.Render("● " + name)
 			if len(svc.Health) > 0 {
-				badge += lipgloss.NewStyle().Foreground(colorYellow).Render(fmt.Sprintf("⚠%d", len(svc.Health)))
+				badge += stylePaused.Render(fmt.Sprintf("⚠%d", len(svc.Health)))
 			}
 			parts = append(parts, badge)
 		} else {
-			parts = append(parts, lipgloss.NewStyle().Foreground(colorRed).Render("● "+name))
+			parts = append(parts, styleStopped.Render("● "+name))
 		}
 	}
 

@@ -21,10 +21,11 @@ import (
 type resizeConfirmKind int
 
 const (
-	confirmResizeNone   resizeConfirmKind = iota
-	confirmResizeApply                    // apply recommended CPU+mem
-	confirmResizeDisk                     // apply disk resize from form
-	confirmResizeCustom                   // apply custom CPU+mem from form
+	confirmResizeNone     resizeConfirmKind = iota
+	confirmResizeApply                      // apply recommended CPU+mem
+	confirmResizeDisk                       // apply disk resize from form
+	confirmResizeCustom                     // apply custom CPU+mem from form
+	confirmResizeApplyAll                   // apply recommendations to every VM
 )
 
 type ResizeModel struct {
@@ -65,8 +66,7 @@ type ResizeModel struct {
 }
 
 func NewResizeModel(client *api.Client, claudeClient *api.ClaudeClient, node api.Node, guests []api.Guest, database *db.DB) ResizeModel {
-	sp := spinner.New()
-	sp.Spinner = spinner.Dot
+	sp := newSpinner()
 
 	// Edit form
 	ef := [2]textinput.Model{}
@@ -380,20 +380,20 @@ func (m ResizeModel) handleKey(msg tea.KeyMsg) (ResizeModel, tea.Cmd) {
 		}
 
 	case "A":
-		// Apply ALL non-ok recommendations at once (no Claude, direct apply).
-		var cmds []tea.Cmd
+		// Apply ALL non-ok recommendations at once — gated behind an
+		// explicit confirmation because it rewrites every VM at once.
+		n := 0
 		for _, a := range m.analyses {
 			if a.OverallStatus() != api.StatusWellSized && a.OverallStatus() != api.StatusNoData {
-				ac := a // capture
-				cmds = append(cmds, m.applyRecommendedCmd(ac))
+				n++
 			}
 		}
-		if len(cmds) == 0 {
+		if n == 0 {
 			m.notice = "All VMs are well-sized"
 		} else {
-			m.notice = fmt.Sprintf("applying %d recommendations…", len(cmds))
-			m.loading = true
-			return m, tea.Batch(cmds...)
+			m.confirmKind = confirmResizeApplyAll
+			m.confirmVM = nil
+			m.notice = ""
 		}
 	}
 	return m, nil
@@ -401,8 +401,24 @@ func (m ResizeModel) handleKey(msg tea.KeyMsg) (ResizeModel, tea.Cmd) {
 
 func (m ResizeModel) handleConfirm(key string) (ResizeModel, tea.Cmd) {
 	switch key {
-	case "y", "Y", "enter":
+	case "y", "Y":
 		switch m.confirmKind {
+		case confirmResizeApplyAll:
+			var cmds []tea.Cmd
+			for _, a := range m.analyses {
+				if a.OverallStatus() != api.StatusWellSized && a.OverallStatus() != api.StatusNoData {
+					ac := a // capture
+					cmds = append(cmds, m.applyRecommendedCmd(ac))
+				}
+			}
+			m.confirmKind = confirmResizeNone
+			if len(cmds) == 0 {
+				m.notice = "All VMs are well-sized"
+				return m, nil
+			}
+			m.notice = fmt.Sprintf("applying %d recommendations…", len(cmds))
+			m.loading = true
+			return m, tea.Batch(cmds...)
 		case confirmResizeApply:
 			if m.confirmVM != nil {
 				a := *m.confirmVM
@@ -425,7 +441,7 @@ func (m ResizeModel) handleConfirm(key string) (ResizeModel, tea.Cmd) {
 				return m, m.applyDiskCmd(a, disk, size)
 			}
 		}
-	case "n", "N", "esc", "q":
+	case "n", "N", "esc", "q", "enter":
 		m.confirmKind = confirmResizeNone
 		m.confirmVM = nil
 		m.notice = "cancelled"
@@ -522,8 +538,7 @@ func (m ResizeModel) View() string {
 	var b strings.Builder
 
 	// Header
-	b.WriteString(styleTitle.Render("⚡ argus") + styleDim.Render(" › ") +
-		styleBold.Render(m.node.Name) + styleDim.Render(" › right-sizing") + "\n")
+	b.WriteString(renderHeader(m.node.Name, "right-sizing") + "\n")
 	if m.nodeStats != nil {
 		b.WriteString(m.nodeCapacityBar() + "\n")
 	}
@@ -601,7 +616,7 @@ func (m ResizeModel) renderTable() string {
 	var b strings.Builder
 	hdr := fmt.Sprintf("  %-6s %-22s %-5s  %-18s %-18s %-12s  %s\n",
 		"VMID", "Name", "Type", "CPU curr→rec", "RAM curr→rec", "Status", "Savings")
-	b.WriteString(styleDim.Render(hdr))
+	b.WriteString(styleSubtle.Render(hdr))
 	b.WriteString(styleDim.Render("  "+strings.Repeat("─", min(m.width-4, 100))) + "\n")
 
 	for i, a := range m.analyses {
@@ -735,6 +750,21 @@ func (m ResizeModel) renderDiskForm() string {
 }
 
 func (m ResizeModel) renderConfirm() string {
+	if m.confirmKind == confirmResizeApplyAll {
+		n := 0
+		for _, a := range m.analyses {
+			if a.OverallStatus() != api.StatusWellSized && a.OverallStatus() != api.StatusNoData {
+				n++
+			}
+		}
+		var b strings.Builder
+		b.WriteString(styleError.Render("  ┌─ Confirm apply-all ──────────────────────────\n"))
+		b.WriteString(fmt.Sprintf("  │  Apply recommended resizes to %d VM(s)?\n", n))
+		b.WriteString(stylePaused.Render("  │  ⚠ Each VM may need a reboot for changes to take effect\n"))
+		b.WriteString(styleError.Render("  └──────────────────────────────────────────────\n"))
+		b.WriteString(styleBold.Render("  Apply to all? " + confirmLabel + " "))
+		return b.String()
+	}
 	if m.confirmVM == nil {
 		return ""
 	}
@@ -769,7 +799,7 @@ func (m ResizeModel) renderConfirm() string {
 		b.WriteString(stylePaused.Render("  │  ⚠ You must resize the filesystem inside the VM separately\n"))
 	}
 	b.WriteString(styleError.Render("  └──────────────────────────────────────────────\n"))
-	b.WriteString(styleBold.Render("  Apply? [Y/n] "))
+	b.WriteString(styleBold.Render("  Apply? " + confirmLabel + " "))
 	return b.String()
 }
 
@@ -813,11 +843,11 @@ func statusOrder(s api.SizingStatus) int {
 func statusLabel(s api.SizingStatus) string {
 	switch s {
 	case api.StatusUnderProvisioned:
-		return lipgloss.NewStyle().Foreground(colorRed).Render("↑ under")
+		return styleStopped.Render("↑ under")
 	case api.StatusOverProvisioned:
-		return lipgloss.NewStyle().Foreground(colorYellow).Render("↓ over")
+		return stylePaused.Render("↓ over")
 	case api.StatusWellSized:
-		return lipgloss.NewStyle().Foreground(colorGreen).Render("✓ ok")
+		return styleRunning.Render("✓ ok")
 	default:
 		return styleDim.Render("? no data")
 	}
@@ -932,4 +962,8 @@ func wrapText(text string, width int) []string {
 		lines = append(lines, cur.String())
 	}
 	return lines
+}
+
+func (m ResizeModel) capturesKeys() bool {
+	return m.editMode || m.diskMode || m.confirmKind != confirmResizeNone
 }

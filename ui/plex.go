@@ -8,7 +8,6 @@ import (
 
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"github.com/alytaphoenix/argus/api"
 	"github.com/alytaphoenix/argus/config"
@@ -59,6 +58,10 @@ type PlexModel struct {
 	// Provision tab
 	provNotice string
 
+	// confirmAutoLib gates "A" (auto-configure libraries from TrueNAS):
+	// it rewrites Plex library paths, so it needs an explicit confirmation.
+	confirmAutoLib bool
+
 	spinner spinner.Model
 	notice  string
 }
@@ -78,8 +81,7 @@ type plexServiceState struct {
 func NewPlexModel(plexClient *api.PlexClient, proxmox *api.Client,
 	trueNAS *api.TrueNASClient, database *db.DB, cfg config.Config) PlexModel {
 
-	sp := spinner.New()
-	sp.Spinner = spinner.Dot
+	sp := newSpinner()
 
 	// Build service list from config
 	services := buildPlexServices(cfg)
@@ -303,6 +305,17 @@ func (m PlexModel) Update(msg tea.Msg) (PlexModel, tea.Cmd) {
 func (m PlexModel) handleKey(msg tea.KeyMsg) (PlexModel, tea.Cmd) {
 	key := msg.String()
 
+	if m.confirmAutoLib {
+		if confirmAnswer(key) {
+			m.confirmAutoLib = false
+			m.notice = "auto-configuring libraries from TrueNAS…"
+			return m, m.autoConfigureLibrariesCmd()
+		}
+		m.confirmAutoLib = false
+		m.notice = "auto-configure cancelled"
+		return m, nil
+	}
+
 	switch key {
 	case "left", "h":
 		if m.tab > 0 {
@@ -346,8 +359,8 @@ func (m PlexModel) handleKey(msg tea.KeyMsg) (PlexModel, tea.Cmd) {
 		case "A":
 			// Auto-configure libraries from TrueNAS media directories
 			if m.trueNAS != nil {
-				m.notice = "auto-configuring libraries from TrueNAS…"
-				return m, m.autoConfigureLibrariesCmd()
+				m.confirmAutoLib = true
+				m.notice = ""
 			} else {
 				m.notice = "TrueNAS not configured — cannot auto-detect media directories"
 			}
@@ -397,9 +410,9 @@ func (m PlexModel) View() string {
 		if m.plexClient == nil {
 			plexDot = styleDim.Render("● Plex not configured")
 		} else if m.plexOnline {
-			plexDot = lipgloss.NewStyle().Foreground(colorGreen).Render("● Plex online")
+			plexDot = styleRunning.Render("● Plex online")
 		} else {
-			plexDot = lipgloss.NewStyle().Foreground(colorRed).Render("● Plex offline")
+			plexDot = styleStopped.Render("● Plex offline")
 		}
 	}
 	b.WriteString(plexDot + "\n")
@@ -421,7 +434,9 @@ func (m PlexModel) View() string {
 		b.WriteString(m.viewProvision(contentH))
 	}
 
-	if m.notice != "" {
+	if m.confirmAutoLib {
+		b.WriteString("\n" + styleError.Render("  Auto-configure Plex libraries from TrueNAS media directories? "+confirmLabel))
+	} else if m.notice != "" {
 		b.WriteString("\n" + styleDim.Render("  "+m.notice))
 	}
 	b.WriteString("\n" + styleDim.Render(m.helpStr()))
@@ -460,7 +475,7 @@ func (m PlexModel) viewStatus(height int) string {
 	}
 
 	if !m.plexOnline {
-		b.WriteString(lipgloss.NewStyle().Foreground(colorRed).Render("  ✗ Plex is offline or unreachable\n"))
+		b.WriteString(styleStopped.Render("  ✗ Plex is offline or unreachable\n"))
 		b.WriteString(styleDim.Render("  Check URL and token in config.toml · r to retry\n"))
 		return b.String()
 	}
@@ -501,7 +516,7 @@ func (m PlexModel) viewStatus(height int) string {
 			row := fmt.Sprintf("  ▶   %-30s %-16s %-10s  %s%s\n",
 				truncate(title, 30), truncate(s.User.Title, 16),
 				truncate(s.Player.Product, 10), sanitizeText(s.Player.State), progress)
-			b.WriteString(lipgloss.NewStyle().Foreground(colorGreen).Render(strings.TrimRight(row, "\n")) + "\n")
+			b.WriteString(styleRunning.Render(strings.TrimRight(row, "\n")) + "\n")
 		}
 	}
 
@@ -529,7 +544,7 @@ func (m PlexModel) viewLibraries(height int) string {
 			for _, root := range m.mediaRoots {
 				b.WriteString(styleDim.Render("    " + root + "\n"))
 			}
-			b.WriteString(lipgloss.NewStyle().Foreground(colorGreen).Render(
+			b.WriteString(styleRunning.Render(
 				"\n  Press A to auto-add these as Plex libraries.\n"))
 		}
 		return b.String()
@@ -586,21 +601,21 @@ func (m PlexModel) viewServices(height int) string {
 				dot = styleDim.Render(string([]rune(m.spinner.View())[:1]))
 				statusStr = styleDim.Render("checking…")
 			} else if svc.Online {
-				dot = lipgloss.NewStyle().Foreground(colorGreen).Render("●")
-				statusStr = lipgloss.NewStyle().Foreground(colorGreen).Render("online")
+				dot = styleRunning.Render("●")
+				statusStr = styleRunning.Render("online")
 				if svc.Status != nil && svc.Status.Status != nil {
 					statusStr += styleDim.Render(" v" + sanitizeText(svc.Status.Status.Version))
 				}
 				if svc.Status != nil && len(svc.Status.Health) > 0 {
-					statusStr += lipgloss.NewStyle().Foreground(colorYellow).Render(
+					statusStr += stylePaused.Render(
 						fmt.Sprintf(" ⚠%d issues", len(svc.Status.Health)))
 				}
 				if svc.Status != nil && len(svc.Status.Queue) > 0 {
 					statusStr += styleDim.Render(fmt.Sprintf(" %d queued", len(svc.Status.Queue)))
 				}
 			} else {
-				dot = lipgloss.NewStyle().Foreground(colorRed).Render("●")
-				statusStr = lipgloss.NewStyle().Foreground(colorRed).Render("offline")
+				dot = styleStopped.Render("●")
+				statusStr = styleStopped.Render("offline")
 			}
 		}
 
@@ -611,7 +626,7 @@ func (m PlexModel) viewServices(height int) string {
 
 		catStyle := styleDim
 		if svc.Def.Category == "arr" {
-			catStyle = lipgloss.NewStyle().Foreground(colorPurple)
+			catStyle = styleCyan
 		}
 
 		row := fmt.Sprintf("  %-3s  %-12s %-32s %-8s  %s",
@@ -638,7 +653,7 @@ func (m PlexModel) viewProvision(height int) string {
 	b.WriteString(styleSubtle.Render("  Deploy Plex Media Server in a Proxmox VM\n\n"))
 
 	if m.plexClient != nil && m.plexOnline {
-		b.WriteString(lipgloss.NewStyle().Foreground(colorGreen).Render(
+		b.WriteString(styleRunning.Render(
 			"  ✓ Plex is already running and online.\n"))
 		b.WriteString(styleDim.Render("  If you need to provision a Plex VM anyway, press p to go to PXE spawn.\n\n"))
 	} else {
@@ -647,11 +662,11 @@ func (m PlexModel) viewProvision(height int) string {
 		b.WriteString(styleDim.Render("    1. Go to PXE → Spawn Node (press p below)\n"))
 		b.WriteString(styleDim.Render("    2. Choose Ubuntu 24.04 LTS profile\n"))
 		b.WriteString(styleDim.Render("    3. After boot, install Plex:\n"))
-		b.WriteString(lipgloss.NewStyle().Foreground(colorPurple).Render(
+		b.WriteString(styleCyan.Render(
 			"         curl https://downloads.plex.tv/plex-keys/PlexSign.key | sudo apt-key add -\n"))
-		b.WriteString(lipgloss.NewStyle().Foreground(colorPurple).Render(
+		b.WriteString(styleCyan.Render(
 			"         echo 'deb https://downloads.plex.tv/repo/deb public main' | sudo tee /etc/apt/sources.list.d/plexmediaserver.list\n"))
-		b.WriteString(lipgloss.NewStyle().Foreground(colorPurple).Render(
+		b.WriteString(styleCyan.Render(
 			"         sudo apt update && sudo apt install -y plexmediaserver\n"))
 		b.WriteString(styleDim.Render("    4. Open http://<plex-ip>:32400/web and claim the server\n"))
 		b.WriteString(styleDim.Render("    5. Add your Plex token and URL to config.toml under [plex]\n\n"))
@@ -681,3 +696,5 @@ func (m PlexModel) helpStr() string {
 	}
 	return "  ←/→ tab · b back · q quit"
 }
+
+func (m PlexModel) capturesKeys() bool { return m.confirmAutoLib }

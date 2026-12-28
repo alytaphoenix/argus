@@ -61,8 +61,7 @@ type BootstrapModel struct {
 
 // NewBootstrapModel constructs the platform bootstrap/registry screen.
 func NewBootstrapModel(client *api.Client, salt *api.SaltClient, database *db.DB, cfg config.Config, sshPassword string) BootstrapModel {
-	sp := spinner.New()
-	sp.Spinner = spinner.Dot
+	sp := newSpinner()
 	registry, _ := formula.BuiltinRegistry()
 	if withUser, err := formula.WithStackDir(registry, stack.DefaultDir()); err == nil {
 		registry = withUser
@@ -97,19 +96,20 @@ func (m BootstrapModel) manager() (*bootstrap.Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	masterID := m.cfg.Bootstrap.SaltMasterID
+	// Salt settings derive from [salt] via ResolveSaltAPI; [bootstrap]
+	// salt_* fields are optional overrides. MasterID falls back to the
+	// conventional "proxmox" when nothing is configured.
+	resolved := m.cfg.ResolveSaltAPI()
+	masterID := resolved.MasterID
 	if masterID == "" {
 		masterID = "proxmox"
 	}
 	ip := resolveHostIP(host)
-	apiURL := m.cfg.Bootstrap.SaltAPIURL
+	apiURL := resolved.APIURL
 	if apiURL == "" {
 		apiURL = "https://" + ip + ":8000"
 	}
-	apiUser := m.cfg.Bootstrap.SaltAPIUser
-	if apiUser == "" {
-		apiUser = "saltapi"
-	}
+	apiUser := resolved.APIUser
 	return bootstrap.NewManager(runner, m.client, m.salt, m.registry, masterID, apiURL, apiUser, m.cfg.Salt.Password, ip)
 }
 
@@ -209,7 +209,7 @@ func (m BootstrapModel) Update(msg tea.Msg) (BootstrapModel, tea.Cmd) {
 func (m BootstrapModel) handleKey(msg tea.KeyMsg) (BootstrapModel, tea.Cmd) {
 	if m.confirm {
 		switch msg.String() {
-		case "y", "Y", "enter":
+		case "y", "Y":
 			ids := append([]string(nil), m.confirmIDs...)
 			m.confirm = false
 			m.confirmIDs = nil
@@ -285,17 +285,18 @@ func (m BootstrapModel) recordApplicaton(msg bootstrapApplyDoneMsg) {
 	if msg.runID != 0 {
 		_ = m.database.UpdateBootstrapRun(msg.runID, "success", strings.Join(msg.run.Log, "\n"), "")
 	}
-	masterID := m.cfg.Bootstrap.SaltMasterID
+	resolved := m.cfg.ResolveSaltAPI()
+	masterID := resolved.MasterID
 	if masterID == "" {
 		masterID = "proxmox"
 	}
-	apiURL := m.cfg.Bootstrap.SaltAPIURL
+	apiURL := resolved.APIURL
 	if apiURL == "" && m.plan != nil {
 		apiURL = "https://" + m.plan.Host + ":8000"
 	}
 	_ = m.database.SavePlatformProfile(db.PlatformProfile{
 		Host: msg.run.Plan.Host, SaltMasterID: masterID, SaltAPIURL: apiURL,
-		SaltAPIUser: m.cfg.Bootstrap.SaltAPIUser, SaltVersion: "3008.x",
+		SaltAPIUser: resolved.APIUser, SaltVersion: "3008.x",
 		Status: "ready", DetailsJSON: string(planJSON), LastChecked: time.Now(),
 	})
 	applied := msg.run.AppliedTargets
@@ -352,7 +353,7 @@ func (m BootstrapModel) currentFormula() (formula.Formula, bool) {
 
 func (m BootstrapModel) View() string {
 	var sb strings.Builder
-	sb.WriteString(styleTitle.Render("⚡ argus") + styleDim.Render(" › ") + styleBold.Render("bootstrap") + "\n\n")
+	sb.WriteString(renderHeader("platform") + "\n\n")
 
 	if m.loading {
 		sb.WriteString("  " + m.spinner.View() + " inspecting platform...\n")
@@ -384,7 +385,7 @@ func (m BootstrapModel) View() string {
 		sb.WriteString(styleDim.Render("  no formulas match this filter") + "\n")
 	} else {
 		hdr := fmt.Sprintf("  %-3s %-18s %-12s %-10s  %s", "", "ID", "CATEGORY", "STATUS", "DETAIL")
-		sb.WriteString(styleDim.Render(hdr) + "\n")
+		sb.WriteString(styleSubtle.Render(hdr) + "\n")
 		for i, f := range fs {
 			mark := " "
 			if m.selected[f.ID] {
@@ -415,7 +416,7 @@ func (m BootstrapModel) View() string {
 	if m.confirm {
 		sb.WriteString(styleBold.Render("  Apply "+fmt.Sprintf("%d formula(s)", len(m.confirmIDs))+"?") +
 			styleDim.Render("  "+strings.Join(m.confirmIDs, ", ")) + "\n")
-		sb.WriteString(styleHelp.Render("  y/enter confirm  n/esc cancel") + "\n")
+		sb.WriteString(styleHelp.Render("  y confirm  n/esc cancel") + "\n")
 	} else if m.applying {
 		sb.WriteString("  " + m.spinner.View() + " applying states...\n")
 	} else {
@@ -447,4 +448,8 @@ func resolveHostIP(host string) string {
 		return ips[0]
 	}
 	return host
+}
+
+func (m BootstrapModel) capturesKeys() bool {
+	return m.confirm || m.applying
 }

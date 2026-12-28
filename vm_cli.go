@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -18,15 +19,30 @@ const vmUsage = `Usage:
 
 Deleting a guest is permanent. The guest must be stopped first. --yes is
 required; --name refuses to delete a guest whose name does not match.
+--no-purge keeps backup/replication/HA references (default: purge them).
+`
+
+const vmListUsage = `Usage: argus vm list [--node NAME] [--json]
+
+List all guests (VMs and containers) across nodes, or one node with --node.
+--json emits a machine-readable array.
+`
+
+const vmDeleteUsage = `Usage: argus vm delete --vmid ID [--node NAME] [--name NAME] [--type qemu|lxc] [--no-purge] --yes
+
+Permanently delete a stopped guest. --yes is required. --name refuses to
+delete a guest whose name does not match. --no-purge keeps backup,
+replication, and HA references (default: purge them).
 `
 
 func runVM(args []string) {
-	if len(args) > 0 && (args[0] == "help" || args[0] == "-h" || args[0] == "--help") {
+	if len(args) > 0 && isHelpArg(args[0]) {
 		fmt.Print(vmUsage)
 		return
 	}
+	rejectLeadingFlags("argus vm", vmUsage, args)
 	cmd := "list"
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+	if len(args) > 0 {
 		cmd = args[0]
 		args = args[1:]
 	}
@@ -44,17 +60,21 @@ func runVM(args []string) {
 func vmClient() (*api.Client, error) {
 	cfg, err := loadConfig()
 	if err != nil {
-		return nil, fmt.Errorf("config error: %w", err)
+		return nil, configErrorHint(fmt.Errorf("config error: %w", err))
 	}
 	if err := cfg.Validate(); err != nil {
-		return nil, err
+		return nil, configErrorHint(err)
 	}
 	return api.NewClient(cfg), nil
 }
 
 func runVMList(args []string) {
+	if printSubHelp(vmListUsage, args) {
+		return
+	}
 	fs := flag.NewFlagSet("argus vm list", flag.ExitOnError)
 	node := fs.String("node", "", "Proxmox node (default: all nodes)")
+	jsonOut := fs.Bool("json", false, "emit JSON")
 	_ = fs.Parse(args)
 
 	client, err := vmClient()
@@ -70,7 +90,14 @@ func runVMList(args []string) {
 		fmt.Fprintf(os.Stderr, "argus vm: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("%-10s %-6s %-8s %-28s %s\n", "NODE", "ID", "TYPE", "NAME", "STATUS")
+	type vmRow struct {
+		Node   string `json:"node"`
+		VMID   int    `json:"vmid"`
+		Type   string `json:"type"`
+		Name   string `json:"name"`
+		Status string `json:"status"`
+	}
+	var rows []vmRow
 	for _, n := range nodes {
 		if *node != "" && n.Name != *node {
 			continue
@@ -81,20 +108,33 @@ func runVMList(args []string) {
 			continue
 		}
 		for _, g := range guests {
-			fmt.Printf("%-10s %-6d %-8s %-28s %s\n", g.Node, g.VMID, g.Type, truncatePlain(g.Name, 28), g.Status)
+			rows = append(rows, vmRow{Node: g.Node, VMID: g.VMID, Type: g.Type, Name: g.Name, Status: g.Status})
 		}
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(os.Stdout).Encode(rows)
+		return
+	}
+	fmt.Printf("%-10s %-6s %-8s %-28s %s\n", "NODE", "ID", "TYPE", "NAME", "STATUS")
+	for _, r := range rows {
+		fmt.Printf("%-10s %-6d %-8s %-28s %s\n", r.Node, r.VMID, r.Type, truncatePlain(r.Name, 28), r.Status)
 	}
 }
 
 func runVMDelete(args []string) {
+	if printSubHelp(vmDeleteUsage, args) {
+		return
+	}
 	fs := flag.NewFlagSet("argus vm delete", flag.ExitOnError)
 	vmid := fs.Int("vmid", 0, "VMID to destroy (required)")
 	node := fs.String("node", "", "Proxmox node (default: find the VMID)")
 	name := fs.String("name", "", "expected guest name; refuses a mismatch")
 	guestType := fs.String("type", "", "qemu or lxc (default: find)")
 	purge := fs.Bool("purge", true, "remove backup/replication/HA references too")
+	noPurge := fs.Bool("no-purge", false, "keep backup/replication/HA references (overrides --purge)")
 	yes := fs.Bool("yes", false, "confirm permanent deletion")
 	_ = fs.Parse(args)
+	purgeEffective := *purge && !*noPurge
 
 	if *vmid <= 0 {
 		fmt.Fprintln(os.Stderr, "argus vm delete: --vmid is required")
@@ -131,8 +171,8 @@ func runVMDelete(args []string) {
 		os.Exit(1)
 	}
 
-	fmt.Printf("Deleting %s %d %q on %s (purge=%t)\n", guest.Type, guest.VMID, guest.Name, guest.Node, *purge)
-	upid, err := client.DeleteGuest(ctx, guest.Node, guest.Type, guest.VMID, *purge)
+	fmt.Printf("Deleting %s %d %q on %s (purge=%t)\n", guest.Type, guest.VMID, guest.Name, guest.Node, purgeEffective)
+	upid, err := client.DeleteGuest(ctx, guest.Node, guest.Type, guest.VMID, purgeEffective)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "argus vm delete: %v\n", err)
 		os.Exit(1)

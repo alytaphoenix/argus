@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+	"github.com/alytaphoenix/argus/keyring"
 )
 
 // Volume is an extra bind mount for one service.
@@ -40,6 +41,9 @@ type Service struct {
 	Env          map[string]string `toml:"env"`
 	Volumes      []Volume          `toml:"volume"`
 	HealthPath   string            `toml:"health_path"`
+	NetworkMode  string            `toml:"network_mode"` // host|none|bridge|service:<id>; joins that container's namespace
+	CapAdd       []string          `toml:"cap_add"`      // Linux capabilities, e.g. NET_ADMIN
+	Devices      []string          `toml:"devices"`      // host device passthrough, e.g. /dev/net/tun
 }
 
 // Definition is a complete service stack.
@@ -201,7 +205,14 @@ func (d *Definition) normalize() {
 }
 
 // Validate checks the definition before anything is rendered or applied.
+// It resolves keychain references via the OS keychain; use ValidateWith to
+// inject a different lookup (tests).
 func (d Definition) Validate() error {
+	return d.ValidateWith(KeychainSecretLookup)
+}
+
+// ValidateWith is Validate with an injected secret lookup.
+func (d Definition) ValidateWith(lookup SecretLookup) error {
 	if err := validName(d.Name); err != nil {
 		return fmt.Errorf("name: %w", err)
 	}
@@ -235,6 +246,12 @@ func (d Definition) Validate() error {
 	}
 	seenID := map[string]bool{}
 	seenPort := map[int]string{}
+	allIDs := map[string]bool{}
+	for _, svc := range d.Services {
+		if svc.ID != "" {
+			allIDs[svc.ID] = true
+		}
+	}
 	for i, svc := range d.Services {
 		where := fmt.Sprintf("service[%d]", i)
 		if err := validName(svc.ID); err != nil {
@@ -255,6 +272,34 @@ func (d Definition) Validate() error {
 				return fmt.Errorf("service %q: port %d is already used by %q", svc.ID, svc.Port, other)
 			}
 			seenPort[svc.Port] = svc.ID
+		}
+		if svc.NetworkMode != "" && !validNetworkMode(svc.NetworkMode) {
+			return fmt.Errorf("service %q: network_mode %q must be host, none, bridge, or service:<id>", svc.ID, svc.NetworkMode)
+		}
+		if owner, shared := strings.CutPrefix(svc.NetworkMode, "service:"); shared {
+			if owner == svc.ID {
+				return fmt.Errorf("service %q: network_mode cannot reference the service itself", svc.ID)
+			}
+			if !allIDs[owner] {
+				return fmt.Errorf("service %q: network_mode references unknown service %q", svc.ID, owner)
+			}
+			if svc.Port != 0 {
+				return fmt.Errorf("service %q: port %d cannot be published while network_mode is %q; docker-compose rejects port publishing on a container that joins another namespace, so publish it on %q",
+					svc.ID, svc.Port, svc.NetworkMode, owner)
+			}
+			if svc.HealthPath != "" {
+				return fmt.Errorf("service %q: health_path needs a published port; probe %q, whose namespace this service joins", svc.ID, owner)
+			}
+		}
+		for _, capability := range svc.CapAdd {
+			if !validCapability(capability) {
+				return fmt.Errorf("service %q: cap_add %q must be an uppercase Linux capability name", svc.ID, capability)
+			}
+		}
+		for _, device := range svc.Devices {
+			if !validDevice(device) {
+				return fmt.Errorf("service %q: devices entry %q must be an absolute host path, optionally host:container", svc.ID, device)
+			}
 		}
 		if err := validAbsPath("config_path", svc.ConfigPath); err != nil {
 			return fmt.Errorf("service %q: %w", svc.ID, err)
@@ -282,6 +327,11 @@ func (d Definition) Validate() error {
 			}
 			if strings.ContainsAny(value, "\r\n") {
 				return fmt.Errorf("service %q: env %s must be a single line", svc.ID, key)
+			}
+			if item, isRef := strings.CutPrefix(value, SecretRefPrefix); isRef {
+				if _, ok := lookup(item); !ok {
+					return fmt.Errorf("service %q: env %s: keychain item %q not found", svc.ID, key, item)
+				}
 			}
 		}
 		seenMount := map[string]bool{svc.ConfigTarget: true}
@@ -329,6 +379,60 @@ func (d Definition) ServicePaths() []string {
 	return out
 }
 
+// SecretRefPrefix marks a service env value as a Keychain reference instead of
+// a literal, so a stack TOML can carry no secret text at all.
+const SecretRefPrefix = "keychain:"
+
+// SecretLookup reads one Keychain item. Injected into ValidateWith /
+// ResolvedWith so tests stay off the OS keychain without mutable globals.
+type SecretLookup func(item string) (string, bool)
+
+// KeychainSecretLookup is the production SecretLookup: it reads the OS
+// keychain via the keyring package.
+func KeychainSecretLookup(item string) (string, bool) {
+	value, err := keyring.Load(item)
+	if err != nil || value == "" {
+		return "", false
+	}
+	return value, true
+}
+
+// Resolved returns a copy of the definition with keychain:<item> env values
+// replaced by their Keychain contents. Only files rendered for a host receive
+// secrets: the Definition itself, TOML output, and error messages keep the
+// reference. Use ResolvedWith to inject a different lookup (tests).
+func (d Definition) Resolved() (Definition, error) {
+	return d.ResolvedWith(KeychainSecretLookup)
+}
+
+// ResolvedWith is Resolved with an injected secret lookup.
+func (d Definition) ResolvedWith(lookup SecretLookup) (Definition, error) {
+	out := d
+	out.Services = make([]Service, len(d.Services))
+	for i, svc := range d.Services {
+		if len(svc.Env) == 0 {
+			out.Services[i] = svc
+			continue
+		}
+		env := make(map[string]string, len(svc.Env))
+		for key, value := range svc.Env {
+			item, isRef := strings.CutPrefix(value, SecretRefPrefix)
+			if !isRef {
+				env[key] = value
+				continue
+			}
+			secret, ok := lookup(item)
+			if !ok {
+				return Definition{}, fmt.Errorf("service %q: env %s: keychain item %q not found", svc.ID, key, item)
+			}
+			env[key] = secret
+		}
+		svc.Env = env
+		out.Services[i] = svc
+	}
+	return out, nil
+}
+
 // Compose renders a deterministic Compose file for the stack.
 func (d Definition) Compose() string {
 	var b strings.Builder
@@ -341,7 +445,22 @@ func (d Definition) Compose() string {
 		b.WriteString("  " + svc.ID + ":\n")
 		b.WriteString("    image: " + yamlString(svc.Image) + "\n")
 		b.WriteString("    container_name: " + yamlString(svc.ID) + "\n")
+		if svc.NetworkMode != "" {
+			b.WriteString("    network_mode: " + yamlString(svc.NetworkMode) + "\n")
+		}
 		b.WriteString("    restart: unless-stopped\n")
+		if len(svc.CapAdd) > 0 {
+			b.WriteString("    cap_add:\n")
+			for _, capability := range svc.CapAdd {
+				b.WriteString("      - " + yamlString(capability) + "\n")
+			}
+		}
+		if len(svc.Devices) > 0 {
+			b.WriteString("    devices:\n")
+			for _, device := range svc.Devices {
+				b.WriteString("      - " + yamlString(device) + "\n")
+			}
+		}
 		if svc.User != "" {
 			b.WriteString("    user: " + yamlString(svc.User) + "\n")
 		}
@@ -518,6 +637,42 @@ func validEnvKey(s string) bool {
 		}
 	}
 	return true
+}
+
+// validNetworkMode accepts the namespace modes a service may declare.
+func validNetworkMode(mode string) bool {
+	switch mode {
+	case "host", "none", "bridge":
+		return true
+	}
+	if owner, ok := strings.CutPrefix(mode, "service:"); ok {
+		return validName(owner) == nil
+	}
+	return false
+}
+
+// validCapability accepts a Linux capability name in upper case; Compose also
+// takes the CAP_ spelling, so both are accepted.
+func validCapability(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, r := range name {
+		upper := r >= 'A' && r <= 'Z'
+		if !upper && r != '_' && !(i > 0 && r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// validDevice accepts "/dev/net/tun" or "/dev/net/tun:/dev/net/tun".
+func validDevice(spec string) bool {
+	host, container, paired := strings.Cut(spec, ":")
+	if !path.IsAbs(host) {
+		return false
+	}
+	return !paired || path.IsAbs(container)
 }
 
 func slug(s string) string {

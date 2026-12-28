@@ -8,7 +8,6 @@ import (
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"github.com/alytaphoenix/argus/api"
 	"github.com/alytaphoenix/argus/db"
@@ -33,6 +32,11 @@ type LifecycleModel struct {
 	confirmDelete     bool
 	confirmDeleteID   int64
 	confirmDeleteName string
+
+	// confirmRun gates "r" (run policy): the policy can stop or snapshot
+	// every VM matching its tag, so it must never fire on a stray key.
+	confirmRun       bool
+	confirmRunPolicy db.VMLifecyclePolicy
 
 	running bool
 	notice  string
@@ -89,9 +93,21 @@ func (m LifecycleModel) Update(msg tea.Msg) (LifecycleModel, tea.Cmd) {
 func (m LifecycleModel) handleKey(msg tea.KeyMsg) (LifecycleModel, tea.Cmd) {
 	key := msg.String()
 
+	if m.confirmRun {
+		if confirmAnswer(key) {
+			p := m.confirmRunPolicy
+			m.confirmRun = false
+			m.running = true
+			return m, m.runPolicyCmd(p)
+		}
+		m.confirmRun = false
+		m.notice = "run cancelled"
+		return m, nil
+	}
+
 	if m.confirmDelete {
 		switch key {
-		case "y", "Y", "enter":
+		case "y", "Y":
 			id := m.confirmDeleteID
 			name := m.confirmDeleteName
 			m.confirmDelete = false
@@ -164,8 +180,8 @@ func (m LifecycleModel) handleKey(msg tea.KeyMsg) (LifecycleModel, tea.Cmd) {
 				m.notice = "refusing to run: empty tag would match every VM — set a tag first"
 				return m, nil
 			}
-			m.running = true
-			return m, m.runPolicyCmd(p)
+			m.confirmRun = true
+			m.confirmRunPolicy = p
 		}
 	}
 	return m, nil
@@ -311,8 +327,11 @@ func (m LifecycleModel) View() string {
 		sb.WriteString(m.viewList())
 	}
 
-	if m.confirmDelete {
-		sb.WriteString("\n" + styleError.Render(fmt.Sprintf("  Delete policy %q? [Y/n]", m.confirmDeleteName)))
+	if m.confirmRun {
+		sb.WriteString("\n" + styleError.Render(fmt.Sprintf("  Run policy %q (%s) on every VM matching tag %q? %s",
+			m.confirmRunPolicy.Name, m.confirmRunPolicy.Action, m.confirmRunPolicy.Tag, confirmLabel)))
+	} else if m.confirmDelete {
+		sb.WriteString("\n" + styleError.Render(fmt.Sprintf("  Delete policy %q? %s", m.confirmDeleteName, confirmLabel)))
 	} else if m.notice != "" {
 		sb.WriteString("\n" + styleDim.Render("  "+m.notice))
 	}
@@ -336,16 +355,12 @@ func (m LifecycleModel) viewList() string {
 		}
 		enStyle := styleDim
 		if !p.Enabled {
-			enStyle = lipgloss.NewStyle().Foreground(colorRed)
+			enStyle = styleStopped
 		}
 		line := fmt.Sprintf("  %-4d %s %-12s %-10s %-8d  %s",
 			p.ID, enStyle.Render(fmt.Sprintf("%-22s", truncate(p.Name, 22))),
 			truncate(p.Tag, 12), p.Action, p.IdleHours, lastRun)
-		if i == m.cursor {
-			sb.WriteString(styleSelected.Render(line) + "\n")
-		} else {
-			sb.WriteString(line + "\n")
-		}
+		writeRow(&sb, line, i == m.cursor)
 	}
 	return sb.String()
 }
@@ -383,4 +398,8 @@ func (m LifecycleModel) helpStr() string {
 		return "  tab advance · enter save · esc cancel"
 	}
 	return "  ↑/↓ navigate · n new · e edit · d delete · r run now · b back"
+}
+
+func (m LifecycleModel) capturesKeys() bool {
+	return m.editing || m.confirmDelete || m.confirmRun
 }

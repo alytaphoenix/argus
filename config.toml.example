@@ -1,12 +1,21 @@
 # Copy to ~/.config/argus/config.toml
-# Env vars: PROXMOX_HOST, PROXMOX_TOKEN_ID, PROXMOX_SECRET, PROXMOX_USERNAME, PROXMOX_PASSWORD
+# Env vars: PROXMOX_HOST, PROXMOX_TOKEN_ID, PROXMOX_SECRET, PROXMOX_USERNAME, PROXMOX_PASSWORD,
+#           PROXMOX_INSECURE (=1 to skip TLS verify)
 #           ARGUS_SSH_USER, ARGUS_SSH_KEY, ARGUS_DOMAIN, ARGUS_TIMEZONE
+#           ARGUS_BOOTSTRAP_SSH_USER, ARGUS_BOOTSTRAP_SSH_KEY,
+#           ARGUS_BOOTSTRAP_SALT_MASTER_ID, ARGUS_BOOTSTRAP_SALT_API_URL, ARGUS_BOOTSTRAP_SALT_API_USER
 #           SALT_URL, SALT_USERNAME, SALT_PASSWORD
 #           NOMAD_URL, NOMAD_TOKEN
 #           PROMETHEUS_URL, PROMETHEUS_TOKEN, ARGUS_METRICS_LISTEN
 #           TECHNITIUM_URL, TECHNITIUM_TOKEN
-#           STEPCA_URL
+#           STEPCA_URL, STEPCA_ACME_PROVISIONER, STEPCA_ACME_URL
+#           TRAEFIK_INGRESS_IP
+#           MATCHBOX_URL, MATCHBOX_TOKEN
+#           CROWDSEC_URL, CROWDSEC_API_KEY
+#           WAZUH_URL, WAZUH_USERNAME, WAZUH_PASSWORD
 #           TRUENAS_URL, TRUENAS_API_KEY
+#           ANTHROPIC_API_KEY
+# Paths:    ARGUS_CONFIG (config file location), ARGUS_STACKS_DIR (stack definitions directory)
 #
 # Secrets should be stored in the macOS Keychain via the Keys screen (tab: Keys).
 # Config file values act as fallback only; keychain entries always take priority.
@@ -35,9 +44,14 @@ admin_email = ""             # operator email for cert SANs / notifications
 [bootstrap]
 ssh_user       = "root"      # SSH user on the Proxmox host (root is required for first bootstrap)
 ssh_key        = ""          # falls back to [globals] ssh_key / ssh-agent
-salt_master_id = ""          # minion ID for the Proxmox host (default: node name)
-salt_api_url   = ""          # default: https://<proxmox-host>:8000
-salt_api_user  = "saltapi"   # PAM user for salt-api
+# Salt settings below are OPTIONAL OVERRIDES. Leave empty to derive from
+# [salt] (recommended — configure Salt once, everything uses it):
+#   salt_master_id → [salt] master_minion → first node name
+#   salt_api_url   → [salt] url → https://<proxmox-host>:8000
+#   salt_api_user  → [salt] username → saltapi
+salt_master_id = ""
+salt_api_url   = ""
+salt_api_user  = ""
 
 # Salt — optional; omit to disable the minions screen (m)
 # master_minion: the minion ID of your salt-master host (usually its hostname).
@@ -162,6 +176,59 @@ url      = "http://loki.yourdomain.com:3100"
 token    = ""       # Bearer token if Loki is behind an auth proxy; store in Keychain via Keys screen (key: loki_token)
 insecure = false
 
+# Hermes — optional; AI-powered automation agent integration
+# salt_target  — minion ID where Hermes + signal-cli run
+# signal_phone — registered Signal account number
+# Env vars: none (set in config or Keychain; key: hermes_api_key)
+[hermes]
+url          = "http://hermes.local:8080"
+api_key      = ""       # Bearer token if auth enabled; store in Keychain via Keys screen
+insecure     = false
+salt_target  = ""
+signal_phone = ""       # e.g. +15555550100
+
+# Cloudflare Tunnel — optional public exposure for selected services.
+# 1. Create a tunnel in the Cloudflare dashboard and put credentials.json
+#    at credentials_file on the node (default /etc/cloudflared/credentials.json).
+# 2. Apply the cloudflared formula (Orch → Bootstrap).
+# 3. Press t on a service in the Services screen to flag it, then W to publish.
+# tunnel_id      — tunnel UUID; leave empty to disable tunneling entirely
+# node           — minion running cloudflared (default: [salt] master_minion)
+# domain         — public zone for hostnames (default: [globals] domain);
+#                  empty → <slug>.<tunnel_id>.cfargotunnel.com
+# credentials_file / config_path — paths on the node
+[tunnel]
+tunnel_id       = ""
+node            = ""
+domain          = ""
+credentials_file = ""
+config_path     = ""
+
+# SSO — optional single sign-on (Authelia-style forward-auth on Traefik).
+# 1. Apply the authelia formula (Orch → Bootstrap), set AUTHELIA_SESSION_DOMAIN
+#    in /etc/authelia/secrets.env, and add users to users_database.yml.
+# 2. Add the portal as a normal service (e.g. name "Auth", host 192.168.1.10,
+#    port 9091) so auth.<domain> routes to it.
+# 3. Set url below, flag services with `s` on the Services screen, press W.
+# url    — provider internal address Traefik calls for verification
+# portal — public login URL (default https://auth.<globals.domain>)
+# domain — session cookie domain (default globals.domain)
+[sso]
+url    = ""
+portal = ""
+domain = ""
+
+# Homepage — dynamic homelab index page built from the service inventory.
+# Served live by `argus homepage` or embedded when the TUI runs with listen set.
+# Cards link to the Traefik FQDN (https://<slug>.<domain>) when a domain is
+# configured, else direct scheme://host:port; status is probed live every 30s.
+# listen — bind address; empty disables the embedded server. Keep on loopback
+#          or put it behind auth (the page lists every service).
+# title  — page heading (default "Homelab")
+[homepage]
+listen = ""
+title  = ""
+
 # Prometheus / Metrics — optional
 # url    — Prometheus server to query in the Metrics screen (tab: Metrics)
 # listen — argus's own /metrics server; scrape at http://host:9099/metrics
@@ -185,54 +252,59 @@ vmid     = 0       # optional: Proxmox VMID of the Plex VM
 vm_node  = ""      # optional: Proxmox node name for the Plex VM
 
 # Servarr companion services — each optional; omit a section to skip that service.
-# api_key: Settings → General → API Key in each app's web UI
+# api_key: Settings → General → API Key in each app's web UI. Leave empty and
+#          store in the Keychain via the Keys screen instead (keys:
+#          sonarr_api_key, radarr_api_key, lidarr_api_key, readarr_api_key,
+#          whisparr_api_key, prowlarr_api_key, bazarr_api_key,
+#          overseerr_api_key, tautulli_api_key). A Keychain entry wins over
+#          any api_key value written here.
 # vmid/vm_node: set if the service runs in a Proxmox VM (for status badge)
 
 [servarr.sonarr]
 url     = "http://192.168.1.50:8989"
-api_key = ""
+api_key = ""  # leave empty — Keychain via Keys screen wins over this value
 insecure = false
 vmid    = 0
 vm_node = ""
 
 [servarr.radarr]
 url     = "http://192.168.1.50:7878"
-api_key = ""
+api_key = ""  # leave empty — Keychain via Keys screen wins over this value
 insecure = false
 vmid    = 0
 vm_node = ""
 
 [servarr.lidarr]
 url     = "http://192.168.1.50:8686"
-api_key = ""
+api_key = ""  # leave empty — Keychain via Keys screen wins over this value
 insecure = false
 
 [servarr.readarr]
 url     = "http://192.168.1.50:8787"
-api_key = ""
+api_key = ""  # leave empty — Keychain via Keys screen wins over this value
 insecure = false
 
 [servarr.whisparr]
 url     = "http://192.168.1.50:6969"
-api_key = ""
+api_key = ""  # leave empty — Keychain via Keys screen wins over this value
 insecure = false
 
 [servarr.prowlarr]
 url     = "http://192.168.1.50:9696"
-api_key = ""
+api_key = ""  # leave empty — Keychain via Keys screen wins over this value
 insecure = false
 
 [servarr.bazarr]
 url     = "http://192.168.1.50:6767"
-api_key = ""
+api_key = ""  # leave empty — Keychain via Keys screen wins over this value
 insecure = false
 
 [servarr.overseerr]
 url     = "http://192.168.1.50:5055"
-api_key = ""
+api_key = ""  # leave empty — Keychain via Keys screen wins over this value
 insecure = false
 
 [servarr.tautulli]
 url     = "http://192.168.1.50:8181"
-api_key = ""
+api_key = ""  # leave empty — Keychain via Keys screen wins over this value
 insecure = false

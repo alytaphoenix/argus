@@ -277,6 +277,28 @@ func (m ServicesModel) deleteServiceCmd(id int64) tea.Cmd {
 	}
 }
 
+// toggleTunnelCmd flips the public Cloudflare Tunnel exposure flag.
+func (m ServicesModel) toggleTunnelCmd(id int64, tunnel bool) tea.Cmd {
+	database := m.database
+	return func() tea.Msg {
+		if database == nil {
+			return serviceTunnelToggledMsg{err: fmt.Errorf("no database")}
+		}
+		return serviceTunnelToggledMsg{tunnel: tunnel, err: database.SetServiceTunnel(id, tunnel)}
+	}
+}
+
+// toggleSSOCmd flips the single sign-on protection flag.
+func (m ServicesModel) toggleSSOCmd(id int64, sso bool) tea.Cmd {
+	database := m.database
+	return func() tea.Msg {
+		if database == nil {
+			return serviceSSOToggledMsg{err: fmt.Errorf("no database")}
+		}
+		return serviceSSOToggledMsg{sso: sso, err: database.SetServiceSSO(id, sso)}
+	}
+}
+
 func (m ServicesModel) wiringApplyCmd() tea.Cmd {
 	saltClient := m.saltClient
 	database := m.database
@@ -372,6 +394,28 @@ func (m ServicesModel) updateSvc(msg tea.Msg) (ServicesModel, tea.Cmd, bool) {
 		}
 		return m, cmd, true
 
+	case serviceTunnelToggledMsg:
+		cmd := m.loadAll()
+		if msg.err != nil {
+			m.notice = "tunnel toggle failed: " + msg.err.Error()
+		} else if msg.tunnel {
+			m.notice = "tunnel exposure ON — press W to publish the ingress rule"
+		} else {
+			m.notice = "tunnel exposure off — press W to remove the ingress rule"
+		}
+		return m, cmd, true
+
+	case serviceSSOToggledMsg:
+		cmd := m.loadAll()
+		if msg.err != nil {
+			m.notice = "sso toggle failed: " + msg.err.Error()
+		} else if msg.sso {
+			m.notice = "SSO protection ON — press W to attach forward-auth"
+		} else {
+			m.notice = "SSO protection off — press W to detach forward-auth"
+		}
+		return m, cmd, true
+
 	case svcWiringAppliedMsg:
 		if msg.err != nil {
 			m.notice = "wiring: " + msg.err.Error()
@@ -464,8 +508,28 @@ func (m ServicesModel) handleSvcTab(key string) (ServicesModel, tea.Cmd) {
 		return m, textinput.Blink
 	case "d":
 		if len(m.services) > 0 && m.svcCursor < len(m.services) {
-			id := m.services[m.svcCursor].ID
-			return m, m.deleteServiceCmd(id)
+			svc := m.services[m.svcCursor]
+			m.svcConfirmAction = "delete"
+			m.svcConfirmID = svc.ID
+			m.svcConfirmName = svc.Name
+		}
+	case "t":
+		// Toggle public exposure via the Cloudflare Tunnel. Security-relevant:
+		// confirming makes the service reachable from the internet.
+		if len(m.services) > 0 && m.svcCursor < len(m.services) {
+			svc := m.services[m.svcCursor]
+			m.svcConfirmAction = "tunnel"
+			m.svcConfirmID = svc.ID
+			m.svcConfirmName = svc.Name
+		}
+	case "s":
+		// Toggle SSO (forward-auth) protection. Turning it OFF removes the
+		// login requirement, so confirm both directions.
+		if len(m.services) > 0 && m.svcCursor < len(m.services) {
+			svc := m.services[m.svcCursor]
+			m.svcConfirmAction = "sso"
+			m.svcConfirmID = svc.ID
+			m.svcConfirmName = svc.Name
 		}
 	case "p":
 		if m.svcCursor < len(m.services) {
@@ -485,8 +549,20 @@ func (m ServicesModel) handleSvcTab(key string) (ServicesModel, tea.Cmd) {
 			m.notice = "salt wiring: set [salt] master_minion in config"
 			return m, nil
 		}
-		m.notice = "pushing pillar + state to " + m.masterMinion + "…"
-		return m, m.wiringApplyCmd()
+		// Pushing pillar + state rewrites the Salt master's config for the
+		// whole service fleet — confirm first.
+		m.svcConfirmAction = "wire"
+		m.svcConfirmName = m.masterMinion
+	case "P":
+		// Base-services preflight report.
+		m.showPreflight = true
+		m.preflightLoading = true
+		return m, m.preflightCmd()
+	case "W":
+		// Wire everything: preflight-gated auto-configuration of DNS,
+		// Traefik routes, and TLS certificates for all enabled services.
+		m.svcConfirmAction = "wireAll"
+		m.svcConfirmName = m.masterMinion
 	}
 	return m, nil
 }
@@ -652,8 +728,8 @@ func (m ServicesModel) viewServices(height int) string {
 	}
 
 	colW := m.width
-	hdrFmt := "  %-4s %-20s %-20s %-6s %-7s %-7s %-8s %-7s  %s\n"
-	header := fmt.Sprintf(hdrFmt, "●", "Name", "Host", "Port", "Scheme", "Status", "Latency", "24h Up", "Registration")
+	hdrFmt := "  %-4s %-20s %-4s %-4s %-20s %-6s %-7s %-7s %-8s %-7s  %s\n"
+	header := fmt.Sprintf(hdrFmt, "●", "Name", "Tun", "SSO", "Host", "Port", "Scheme", "Status", "Latency", "24h Up", "Registration")
 	b.WriteString(styleSubtle.Render(truncate(header, colW)))
 	b.WriteString(styleDim.Render(strings.Repeat("─", min(colW, 112))) + "\n")
 
@@ -667,11 +743,11 @@ func (m ServicesModel) viewServices(height int) string {
 		latency := "—"
 		if hasHC {
 			if hc.Up {
-				dot = lipgloss.NewStyle().Foreground(colorGreen).Render("●")
+				dot = styleRunning.Render("●")
 				status = "up"
 				latency = fmt.Sprintf("%dms", hc.LatencyMs)
 			} else {
-				dot = lipgloss.NewStyle().Foreground(colorRed).Render("●")
+				dot = styleStopped.Render("●")
 				status = "down"
 			}
 		}
@@ -679,9 +755,17 @@ func (m ServicesModel) viewServices(height int) string {
 		if pct, ok := m.uptimePct[svc.ID]; ok {
 			uptimeStr = fmt.Sprintf("%.0f%%", pct*100)
 		}
+		tunCol := ""
+		if svc.Tunnel {
+			tunCol = stylePaused.Render("yes")
+		}
+		ssoCol := ""
+		if svc.SSO {
+			ssoCol = stylePaused.Render("yes")
+		}
 		regBadge := m.registrationBadge(svc.Host)
-		row := fmt.Sprintf("  %-4s %-20s %-20s %-6d %-7s %-7s %-8s %-7s  %s",
-			dot, truncate(svc.Name, 20), truncate(svc.Host, 20),
+		row := fmt.Sprintf("  %-4s %-20s %-4s %-4s %-20s %-6d %-7s %-7s %-8s %-7s  %s",
+			dot, truncate(svc.Name, 20), tunCol, ssoCol, truncate(svc.Host, 20),
 			svc.Port, svc.Scheme, status, latency, uptimeStr, regBadge)
 		if i == m.svcCursor {
 			b.WriteString(styleSelected.Render(truncate(row, colW)) + "\n")
@@ -707,7 +791,7 @@ func (m ServicesModel) viewServices(height int) string {
 func (m ServicesModel) registrationBadge(host string) string {
 	banBadge := ""
 	if m.bannedHosts[host] {
-		banBadge = " " + lipgloss.NewStyle().Foreground(colorRed).Bold(true).Render("⚡CS")
+		banBadge = " " + styleError.Render("⚡CS")
 	}
 
 	h, ok := m.serviceHosts[host]
@@ -715,7 +799,7 @@ func (m ServicesModel) registrationBadge(host string) string {
 		return styleDim.Render("[unregistered — p to provision]") + banBadge
 	}
 	if h.ProvisionPending {
-		return lipgloss.NewStyle().Foreground(colorYellow).Render("[provision pending]") + banBadge
+		return stylePaused.Render("[provision pending]") + banBadge
 	}
 	switch h.RegistrationType {
 	case "managed":
@@ -726,9 +810,9 @@ func (m ServicesModel) registrationBadge(host string) string {
 		if h.WazuhEnrolled {
 			extras += " wazuh"
 		}
-		return lipgloss.NewStyle().Foreground(colorGreen).Render("[M] managed"+extras) + banBadge
+		return styleRunning.Render("[M] managed"+extras) + banBadge
 	case "unmanaged":
-		return lipgloss.NewStyle().Foreground(colorWhite).Faint(true).Render("[U] monitor only") + banBadge
+		return styleSubtle.Render("[U] monitor only") + banBadge
 	}
 	return styleDim.Render("[?]") + banBadge
 }
@@ -744,10 +828,10 @@ func (m ServicesModel) viewHostDialog() string {
 		b.WriteString(styleBold.Render(fmt.Sprintf("  Host: %s", host)) + "\n")
 		b.WriteString(border + "\n\n")
 		b.WriteString(styleDim.Render("  This host has not been provisioned or registered.\n\n"))
-		b.WriteString(lipgloss.NewStyle().Foreground(colorGreen).Render(
+		b.WriteString(styleRunning.Render(
 			"  [P]  Provision   — Queue for new deployment via PXE\n"))
 		b.WriteString(styleDim.Render("         Sets up a fresh node; redirects to PXE screen.\n\n"))
-		b.WriteString(lipgloss.NewStyle().Foreground(colorWhite).Render(
+		b.WriteString(styleText.Render(
 			"  [R]  Register    — Onboard this existing running host\n"))
 		b.WriteString(styleDim.Render("         Host is already running; bring it under management.\n\n"))
 		b.WriteString(border + "\n")
@@ -761,12 +845,12 @@ func (m ServicesModel) viewHostDialog() string {
 		b.WriteString("\n")
 		b.WriteString(styleBold.Render(fmt.Sprintf("  Register: %s%s", host, vmInfo)) + "\n")
 		b.WriteString(border + "\n\n")
-		b.WriteString(lipgloss.NewStyle().Foreground(colorGreen).Bold(true).Render(
+		b.WriteString(styleRunningBold.Render(
 			"  [M]  Managed      — Full management\n"))
 		b.WriteString(styleDim.Render("         • Apply Salt states (hardening, config, packages)\n"))
 		b.WriteString(styleDim.Render("         • Enroll in CrowdSec bouncer network\n"))
 		b.WriteString(styleDim.Render("         • Configure Wazuh agent monitoring\n\n"))
-		b.WriteString(lipgloss.NewStyle().Foreground(colorWhite).Render(
+		b.WriteString(styleText.Render(
 			"  [U]  Unmanaged    — Monitor & alert only\n"))
 		b.WriteString(styleDim.Render("         • Health check polling (existing service checks)\n"))
 		b.WriteString(styleDim.Render("         • Security events forwarded to Security screen\n"))
@@ -785,10 +869,10 @@ func (m ServicesModel) viewHostDialog() string {
 			b.WriteString(styleDim.Render(fmt.Sprintf("  Since:   %s\n", h.RegisteredAt.Format("2006-01-02 15:04"))))
 		}
 		if h.SaltApplied {
-			b.WriteString(lipgloss.NewStyle().Foreground(colorGreen).Render("  ✓ Salt applied\n"))
+			b.WriteString(styleRunning.Render("  ✓ Salt applied\n"))
 		}
 		if h.WazuhEnrolled {
-			b.WriteString(lipgloss.NewStyle().Foreground(colorGreen).Render("  ✓ Wazuh enrolled\n"))
+			b.WriteString(styleRunning.Render("  ✓ Wazuh enrolled\n"))
 		}
 		if h.DiscoveredPorts != "" {
 			b.WriteString(styleDim.Render(fmt.Sprintf("  Ports:   %s\n", h.DiscoveredPorts)))
@@ -813,11 +897,11 @@ func (m ServicesModel) viewHostDialog() string {
 				style := styleDim
 				switch sev {
 				case "critical":
-					style = lipgloss.NewStyle().Foreground(colorRed).Bold(true)
+					style = styleError
 				case "high":
-					style = lipgloss.NewStyle().Foreground(colorRed)
+					style = styleStopped
 				case "medium":
-					style = lipgloss.NewStyle().Foreground(colorYellow)
+					style = stylePaused
 				}
 				row := fmt.Sprintf("  %-14s %-12s  %s", f.Check, wellKnownFromCheck(f.Check), sev)
 				b.WriteString(style.Render(row) + "\n")
@@ -888,9 +972,9 @@ func (m ServicesModel) svcHelpString() string {
 	if m.pickingTemplate {
 		return "  ↑/↓ navigate · enter apply · esc cancel"
 	}
-	hint := "  ↑/↓ navigate · a add · ctrl+t template · d delete · r health-check · p provision/register · D discover"
+	hint := "  ↑/↓ navigate · a add · ctrl+t template · d delete · t tunnel · s sso · r health-check · p provision/register · D discover"
 	if m.saltClient != nil && m.masterMinion != "" {
-		hint += " · w wire (salt)"
+		hint += " · w wire · W wire all · P preflight"
 	}
 	return hint + " · ←/→ tab"
 }

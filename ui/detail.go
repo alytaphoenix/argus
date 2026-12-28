@@ -66,8 +66,7 @@ type DetailModel struct {
 }
 
 func NewDetailModel(client *api.Client, saltClient *api.SaltClient, guest api.Guest, sshUser, sshPassword, backupStorage string) DetailModel {
-	s := spinner.New()
-	s.Spinner = spinner.Dot
+	s := newSpinner()
 
 	logUnitTI := textinput.New()
 	logUnitTI.Placeholder = "unit name (blank = all)"
@@ -360,7 +359,7 @@ func (m DetailModel) Update(msg tea.Msg) (DetailModel, tea.Cmd) {
 	case tea.KeyMsg:
 		if m.confirm != confirmNone {
 			switch msg.String() {
-			case "y", "Y", "enter":
+			case "y", "Y":
 				switch m.confirm {
 				case confirmStop:
 					m.confirm = confirmNone
@@ -498,11 +497,7 @@ func (m DetailModel) View() string {
 	var sb strings.Builder
 	g := m.guest
 
-	breadcrumb := styleTitle.Render("⚡ argus") +
-		styleDim.Render(" › ") +
-		styleBold.Render(g.Node) +
-		styleDim.Render(" › ") +
-		styleBold.Render(fmt.Sprintf("%s (%d)", g.Name, g.VMID))
+	breadcrumb := renderHeader(g.Node, fmt.Sprintf("%s (%d)", g.Name, g.VMID))
 	sb.WriteString(breadcrumb + "\n\n")
 
 	if m.loading {
@@ -554,11 +549,11 @@ func (m DetailModel) View() string {
 	sb.WriteString("\n")
 
 	if m.confirm == confirmStop {
-		sb.WriteString(styleError.Render(fmt.Sprintf("  Stop %q? [Y/n]", g.Name)) + "\n\n")
+		sb.WriteString(styleError.Render(fmt.Sprintf("  Stop %q? [y/N]", g.Name)) + "\n\n")
 	} else if m.confirm == confirmReboot {
-		sb.WriteString(stylePaused.Render(fmt.Sprintf("  Reboot %q? [Y/n]", g.Name)) + "\n\n")
+		sb.WriteString(stylePaused.Render(fmt.Sprintf("  Reboot %q? [y/N]", g.Name)) + "\n\n")
 	} else if m.confirm == confirmDeleteSnapshot && m.snapCursor < len(m.snaps) {
-		sb.WriteString(styleError.Render(fmt.Sprintf("  Delete snapshot %q? [Y/n]", m.snaps[m.snapCursor].Name)) + "\n\n")
+		sb.WriteString(styleError.Render(fmt.Sprintf("  Delete snapshot %q? [y/N]", m.snaps[m.snapCursor].Name)) + "\n\n")
 	} else if m.fetchingIP {
 		sb.WriteString("  " + m.spinner.View() + " looking up IP...\n\n")
 	} else if m.err != nil {
@@ -705,4 +700,8 @@ func (m DetailModel) viewBackups() string {
 		sb.WriteString(fmt.Sprintf("  %-40s  %s  %s  %s\n", truncate(volid, 40), ts, size, sanitizeText(notes)))
 	}
 	return sb.String()
+}
+
+func (m DetailModel) capturesKeys() bool {
+	return m.confirm != confirmNone || m.snapInput.Focused() || m.logUnit.Focused()
 }

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,6 +36,9 @@ type Config struct {
 	Loki          LokiConfig          `toml:"loki"`
 	HomeAssistant HomeAssistantConfig `toml:"homeassistant"`
 	Hermes        HermesConfig        `toml:"hermes"`
+	Tunnel        TunnelConfig        `toml:"tunnel"`
+	SSO           SSOConfig           `toml:"sso"`
+	Homepage      HomepageConfig      `toml:"homepage"`
 }
 
 // PlexConfig configures the Plex Media Server integration.
@@ -95,9 +99,73 @@ type GlobalsConfig struct {
 type BootstrapConfig struct {
 	SSHUser      string `toml:"ssh_user"`       // SSH user for the Proxmox host (default root)
 	SSHKey       string `toml:"ssh_key"`        // private key path; falls back to [globals] ssh_key
-	SaltMasterID string `toml:"salt_master_id"` // minion ID for the Salt master (default: node name)
-	SaltAPIURL   string `toml:"salt_api_url"`   // default https://<host>:8000
-	SaltAPIUser  string `toml:"salt_api_user"`  // PAM user for salt-api (default saltapi)
+	SaltMasterID string `toml:"salt_master_id"` // optional override; defaults to [salt] master_minion
+	SaltAPIURL   string `toml:"salt_api_url"`   // optional override; defaults to [salt] url or https://<host>:8000
+	SaltAPIUser  string `toml:"salt_api_user"`  // optional override; defaults to [salt] username or saltapi
+}
+
+// ResolvedSaltAPI holds the effective salt-api connection settings used by
+// the platform bootstrap and stack operations.
+type ResolvedSaltAPI struct {
+	MasterID string // minion ID of the salt master ("" → caller substitutes node name)
+	APIURL   string // salt-api base URL
+	APIUser  string // PAM/eauth user for salt-api
+}
+
+// ResolveSaltAPI derives the effective salt-api settings. [salt] is the
+// single source of truth — configure it once and the Salt tab, bootstrap,
+// and stack operations all use it. The [bootstrap] salt_* fields are
+// optional overrides for operators whose salt-api lives elsewhere.
+//
+// Precedence per field: [bootstrap] override → [salt] value → derived
+// default (API URL: same scheme/host as the Proxmox API with port 8000;
+// user: "saltapi"). MasterID stays "" when underived so callers can
+// substitute the first Proxmox node name before falling back to "proxmox".
+func (cfg *Config) ResolveSaltAPI() ResolvedSaltAPI {
+	r := ResolvedSaltAPI{
+		MasterID: cfg.Bootstrap.SaltMasterID,
+		APIURL:   cfg.Bootstrap.SaltAPIURL,
+		APIUser:  cfg.Bootstrap.SaltAPIUser,
+	}
+	if r.MasterID == "" {
+		r.MasterID = cfg.Salt.MasterMinion
+	}
+	if r.APIURL == "" {
+		r.APIURL = cfg.Salt.URL
+	}
+	if r.APIUser == "" {
+		r.APIUser = cfg.Salt.Username
+	}
+	if r.APIURL == "" {
+		r.APIURL = deriveSaltAPIURL(cfg.Host)
+	}
+	if r.APIUser == "" {
+		r.APIUser = "saltapi"
+	}
+	return r
+}
+
+// deriveSaltAPIURL derives the default salt-api URL from the Proxmox API
+// address: same scheme and hostname, port 8000 (salt-api's default port).
+// Schemeless hosts are treated as https. Returns "" when the host cannot
+// be parsed.
+func deriveSaltAPIURL(host string) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
+	}
+	if !strings.Contains(host, "://") {
+		host = "https://" + host
+	}
+	u, err := url.Parse(host)
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	scheme := u.Scheme
+	if scheme == "" {
+		scheme = "https"
+	}
+	return scheme + "://" + u.Hostname() + ":8000"
 }
 
 // MatchboxConfig configures the Matchbox PXE provisioning server.
@@ -117,8 +185,9 @@ type WazuhConfig struct {
 	URL      string `toml:"url"`      // e.g. https://wazuh-manager:55000
 	Username string `toml:"username"` // wazuh-wui or similar
 	Password string `toml:"password"`
-	// Insecure skips TLS verification. Wazuh ships with a self-signed cert,
-	// so this defaults to true when unset (see NewWazuhClient).
+	// Insecure skips TLS verification. TLS is verified by default; Wazuh
+	// commonly ships with a self-signed cert, so operators who cannot install
+	// the CA must explicitly set insecure = true (see NewWazuhClient).
 	Insecure *bool `toml:"insecure"`
 }
 
@@ -168,6 +237,30 @@ type TraefikConfig struct {
 	IngressIP string `toml:"ingress_ip"`
 }
 
+// SSOConfig configures single sign-on for services via an Authelia-style
+// forward-auth provider on Traefik. Configured when URL is set.
+type SSOConfig struct {
+	// URL is the provider's internal address Traefik calls for verification
+	// (e.g. http://192.168.0.42:9091 — the authelia container).
+	URL string `toml:"url"`
+	// Portal is the public login URL users are redirected to
+	// (e.g. https://auth.example.com).
+	Portal string `toml:"portal"`
+	// Domain is the session cookie domain; defaults to globals.domain.
+	Domain string `toml:"domain"`
+}
+
+// HomepageConfig configures the dynamic homelab index page server.
+// Empty Listen disables it.
+type HomepageConfig struct {
+	// Listen is the address the index server binds, e.g. "127.0.0.1:8080".
+	// Defaults to loopback; only use "0.0.0.0" behind a firewall or
+	// authenticated reverse proxy — the page lists every service.
+	Listen string `toml:"listen"`
+	// Title is the page heading; defaults to "Homelab".
+	Title string `toml:"title"`
+}
+
 // HomeAssistantConfig configures the Home Assistant integration.
 type HomeAssistantConfig struct {
 	URL      string `toml:"url"`      // e.g. http://homeassistant.local:8123
@@ -182,6 +275,16 @@ type HermesConfig struct {
 	Insecure    bool   `toml:"insecure"`     // skip TLS verify
 	SaltTarget  string `toml:"salt_target"`  // minion ID where Hermes + signal-cli run
 	SignalPhone string `toml:"signal_phone"` // registered Signal account number, e.g. +15555550100
+}
+
+// TunnelConfig configures the Cloudflare Tunnel used to expose selected
+// services publicly. Configured when TunnelID is set.
+type TunnelConfig struct {
+	Node            string `toml:"node"`             // minion running cloudflared; defaults to the salt master minion
+	TunnelID        string `toml:"tunnel_id"`        // Cloudflare tunnel UUID
+	CredentialsFile string `toml:"credentials_file"` // path on the node, default /etc/cloudflared/credentials.json
+	ConfigPath      string `toml:"config_path"`      // path on the node, default /etc/cloudflared/config.yml
+	Domain          string `toml:"domain"`           // public zone for tunnel hostnames; defaults to globals.domain
 }
 
 // LokiConfig configures optional Grafana Loki log browsing in the Metrics screen.
@@ -451,16 +554,14 @@ func (cfg *Config) ApplyGlobals() {
 		cfg.StepCA.ACMEProvisioner = "acme"
 	}
 
-	// Bootstrap defaults. The Proxmox host normally uses root over SSH, and
-	// salt-api uses a dedicated PAM user.
+	// Bootstrap defaults. The Proxmox host normally uses root over SSH.
+	// Salt settings are NOT defaulted here: ResolveSaltAPI derives them from
+	// [salt] at use time, so a default written here would shadow [salt].
 	if cfg.Bootstrap.SSHUser == "" {
 		cfg.Bootstrap.SSHUser = "root"
 	}
 	if cfg.Bootstrap.SSHKey == "" {
 		cfg.Bootstrap.SSHKey = g.SSHKey
-	}
-	if cfg.Bootstrap.SaltAPIUser == "" {
-		cfg.Bootstrap.SaltAPIUser = "saltapi"
 	}
 }
 
@@ -507,15 +608,35 @@ func migrateLegacyConfig(path string) {
 }
 
 // SaveProxmoxSetup writes a minimal config file from the first-run setup
-// screen. The password is stored in the Keychain, never in the file. Other
-// integrations are introspected at runtime or added to the file by hand.
+// screen using ticket auth (username/password). The password is stored in the
+// Keychain, never in the file. Other integrations are introspected at runtime
+// or added to the file by hand.
 //
 // ciSSHKey is the canonical public key new VMs are provisioned with; it is
-// always written so provisioning has a default. privateKeyPath is the
-// absolute path of the keypair argus generated for that public key — private
-// key material is never written, and the line is omitted when the operator
-// pasted a public key whose private half lives elsewhere.
-func SaveProxmoxSetup(host, username string, insecure bool, ciSSHKey, privateKeyPath string) error {
+// always written to [defaults] ci_ssh_key so provisioning has a default.
+//
+// Deliberately NOT written: [globals] ssh_key. The keypair argus generates
+// at first run is for cloud-init on future VMs — it is not authorized on the
+// Proxmox host itself, so writing its private key path as the global SSH key
+// made the platform bootstrap try (and fail) to SSH to the host with it.
+// Host SSH credentials belong in [bootstrap] ssh_user/ssh_key, set explicitly
+// by the operator.
+func SaveProxmoxSetup(host, username string, insecure bool, ciSSHKey string) error {
+	return saveProxmoxSetup(host, "username", username, "Password", "proxmox_password", insecure, ciSSHKey)
+}
+
+// SaveProxmoxTokenSetup is SaveProxmoxSetup for API-token auth: it writes
+// token_id instead of username. The token secret is stored in the Keychain
+// (key: proxmox_secret), never in the file.
+func SaveProxmoxTokenSetup(host, tokenID string, insecure bool, ciSSHKey string) error {
+	return saveProxmoxSetup(host, "token_id", tokenID, "API token secret", "proxmox_secret", insecure, ciSSHKey)
+}
+
+// saveProxmoxSetup writes the minimal first-run config shared by both auth
+// modes. authField/authValue are the TOML key/value for the identity
+// (username or token_id); secretDesc/keychainKey describe the secret that
+// lives in the Keychain instead of the file.
+func saveProxmoxSetup(host, authField, authValue, secretDesc, keychainKey string, insecure bool, ciSSHKey string) error {
 	path, err := defaultPath()
 	if err != nil {
 		return err
@@ -524,15 +645,13 @@ func SaveProxmoxSetup(host, username string, insecure bool, ciSSHKey, privateKey
 		return err
 	}
 	content := fmt.Sprintf(`# Generated by argus first-run setup.
-# Password is stored in the macOS Keychain (key: proxmox_password).
+# %s is stored in the macOS Keychain (key: %s).
 # See config.toml.example for optional integrations (salt, nomad, plex, ...).
+# Host SSH for the platform bootstrap: set [bootstrap] ssh_user/ssh_key.
 host     = %q
-username = %q
+%s = %q
 insecure = %v
-`, host, username, insecure)
-	if privateKeyPath != "" {
-		content += fmt.Sprintf("\n[globals]\nssh_key = %q\n", privateKeyPath)
-	}
+`, secretDesc, keychainKey, host, authField, authValue, insecure)
 	content += fmt.Sprintf("\n[defaults]\nci_ssh_key = %q\n", ciSSHKey)
 	return os.WriteFile(path, []byte(content), 0o600)
 }

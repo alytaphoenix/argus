@@ -118,7 +118,11 @@ func detailHelpStr() string {
 }
 
 func saltHelpStr() string {
-	return styleHelp.Render("↑/k up  ↓/j down  enter detail  a apply highstate  R refresh  b back  q quit")
+	return styleHelp.Render("↑/k up  ↓/j down  enter detail  a apply highstate  D distribute ssh key  K keys  s salt setup  R refresh  b back  q quit")
+}
+
+func saltKeysHelpStr() string {
+	return styleHelp.Render("↑/k up  ↓/j down  a accept pending (confirms)  r reject (confirms)  d delete (confirms)  K back  R refresh")
 }
 
 func saltDetailHelpStr() string {
