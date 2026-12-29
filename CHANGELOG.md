@@ -8,6 +8,24 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The **traefik** formula now renders its compose file inline via Jinja with
+  an `argus_traefik_ssl_cert_file` pillar that sets `SSL_CERT_FILE` inside the
+  container. Previously the compose was a static file, so re-applying the
+  formula (e.g. as a dependency of another formula) silently removed the
+  `SSL_CERT_FILE` environment variable that Traefik needs to trust a private
+  step-ca when its ACME client calls the CA API. Also switched from
+  `docker-compose` (v1) to `docker compose` (v2) for consistency with the
+  other formulas.
+- The **authelia** formula was modernized for Authelia 4.38+: the image is
+  pinned to `authelia/authelia:4.39.28`, the configuration uses the current
+  key names (`server.address`, `session.cookies`, `session.remember_me`,
+  `identity_validation.reset_password.jwt_secret`), secrets use the modern
+  environment variable names, and a default admin user is generated on first
+  deploy with a random password stored at `/etc/authelia/ADMIN_PASSWORD`.
+  Previously the formula shipped an empty `users: {}` database which caused
+  Authelia 4.39+ to crash-loop on startup ("users: non zero value required"),
+  and the old-style config keys produced deprecation warnings and conflicts
+  (`session.domain` vs `session.cookies`).
 - The **stepca** formula survived its first real deployment: the image is
   pinned to `smallstep/step-ca:0.30.2` (0.31.x breaks ACME against Traefik,
   smallstep/certificates#2917), the state directory is owned by UID 1000 so

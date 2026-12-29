@@ -148,11 +148,12 @@ func catalog() []Formula {
 			States:      []string{"argus.traefik"},
 			Health:      &Health{TCP: "127.0.0.1:80"},
 			Files: map[string]string{
-				"init.sls":     traefikSLS,
-				"compose.yaml": traefikCompose,
-				"traefik.yml":  traefikStaticConfig,
+				"init.sls":    traefikSLS,
+				"traefik.yml": traefikStaticConfig,
 			},
-			Docs: "Runs traefik:v3 with :80/:443. The docker socket is mounted read-only; this is still a privileged interface.",
+			Docs: "Runs traefik:v3 with :80/:443. The docker socket is mounted read-only; this is still a privileged interface. " +
+				"Pillar argus_traefik_ssl_cert_file sets SSL_CERT_FILE to a CA bundle path inside the container " +
+				"(needed for Traefik to trust a private step-ca when its ACME client calls the CA API).",
 		},
 		{
 			ID:          "cloudflared",
@@ -188,15 +189,14 @@ func catalog() []Formula {
 			States:      []string{"argus.authelia"},
 			Health:      &Health{TCP: "127.0.0.1:9091", Path: "/api/health"},
 			Files: map[string]string{
-				"init.sls":           autheliaSLS,
-				"compose.yaml":       autheliaCompose,
-				"configuration.yml":  autheliaConfig,
-				"users_database.yml": autheliaUsers,
+				"init.sls":          autheliaSLS,
+				"compose.yaml":      autheliaCompose,
+				"configuration.yml": autheliaConfig,
 			},
-			Docs: "Runs authelia + redis with auto-generated secrets in /etc/authelia/secrets.env. " +
-				"After installing: set AUTHELIA_SESSION_DOMAIN in that file to your cookie domain, add users to " +
-				"/etc/authelia/users_database.yml (hash passwords with `docker exec authelia authelia crypto hash generate argon2`), " +
-				"then set [sso] url/portal in argus and flag services with `s` on the Services screen. Press `W` to wire forward-auth.",
+			Docs: "Runs authelia/authelia:4.39.28 + redis with auto-generated secrets in /etc/authelia/secrets.env. " +
+				"A default admin user is created on first deploy; the random password is at /etc/authelia/ADMIN_PASSWORD " +
+				"(change it after first login). Pillars: argus_sso_domain (cookie domain), argus_sso_portal (public URL). " +
+				"Then set [sso] url/portal in argus and flag services with `s` on the Services screen. Press `W` to wire forward-auth.",
 		},
 		{
 			ID:          "stepca",
@@ -417,6 +417,15 @@ volumes:
 `
 
 const traefikSLS = `# Managed by argus — Traefik container.
+# Pillars:
+#   argus_traefik_ssl_cert_file  path to a CA bundle inside the container
+#                                (e.g. /etc/traefik/certs/ca-bundle.crt) set as
+#                                SSL_CERT_FILE so Traefik trusts a private CA
+#                                when its ACME client calls the CA API.
+#                                The traefik:v3 image is scratch-based: Go
+#                                reads SSL_CERT_FILE *instead of* the system
+#                                bundle, so the bundle must include both
+#                                system roots and the private CA root.
 include:
   - argus.docker
 
@@ -438,14 +447,32 @@ include:
 argus-traefik-compose:
   file.managed:
     - name: /opt/argus/traefik/compose.yaml
-    - source: salt://argus/traefik/compose.yaml
     - makedirs: True
+    - contents: |
+        services:
+          traefik:
+            image: traefik:v3
+            container_name: traefik
+            restart: unless-stopped
+            command:
+              - --configFile=/etc/traefik/traefik.yml
+            ports:
+              - "80:80"
+              - "443:443"
+{%- set ssl_cert_file = pillar.get('argus_traefik_ssl_cert_file', '') %}
+{%- if ssl_cert_file %}
+            environment:
+              - SSL_CERT_FILE={{ ssl_cert_file }}
+{%- endif %}
+            volumes:
+              - /var/run/docker.sock:/var/run/docker.sock:ro
+              - /etc/traefik:/etc/traefik
 
 argus-traefik-up:
   cmd.run:
-    - name: docker-compose up -d
+    - name: docker compose up -d
     - cwd: /opt/argus/traefik
-    - unless: docker-compose ps --services --filter status=running | grep -qx traefik
+    - unless: docker compose ps --services --filter status=running | grep -qx traefik
     - require:
       - file: argus-traefik-compose
       - file: /etc/traefik/traefik.yml
@@ -453,28 +480,14 @@ argus-traefik-up:
       - service: argus-docker-service
 
 # Recreate the container when the compose definition changes (for example when
-# upgrading to the configFile + /etc/traefik mount layout).
+# upgrading to the configFile + /etc/traefik mount layout, or when the
+# SSL_CERT_FILE pillar changes).
 argus-traefik-reload:
   cmd.wait:
-    - name: docker-compose up -d
+    - name: docker compose up -d
     - cwd: /opt/argus/traefik
     - watch:
       - file: argus-traefik-compose
-`
-
-const traefikCompose = `services:
-  traefik:
-    image: traefik:v3
-    container_name: traefik
-    restart: unless-stopped
-    command:
-      - --configFile=/etc/traefik/traefik.yml
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - /etc/traefik:/etc/traefik
 `
 
 const traefikStaticConfig = `# Managed by argus — Traefik static configuration.
@@ -525,8 +538,11 @@ const cloudflaredCompose = `services:
 
 const autheliaSLS = `# Managed by argus — Authelia SSO portal + redis.
 # Secrets are generated once on the node into /etc/authelia/secrets.env.
-# Set AUTHELIA_SESSION_DOMAIN there to your cookie domain (e.g. example.com),
-# and add users to /etc/authelia/users_database.yml.
+# A default admin user is created on first deploy with a random password
+# printed to /etc/authelia/ADMIN_PASSWORD (read it with: cat /etc/authelia/ADMIN_PASSWORD).
+# Pillars:
+#   argus_sso_domain   session cookie domain (default: localhost)
+#   argus_sso_portal   public portal URL (default: https://auth.<argus_sso_domain>)
 include:
   - argus.docker
 
@@ -538,25 +554,47 @@ argus-authelia-secrets:
   cmd.run:
     - name: |
         if [ ! -f /etc/authelia/secrets.env ]; then
-          echo "AUTHELIA_JWT_SECRET=$(openssl rand -hex 32)" > /etc/authelia/secrets.env
+          echo "AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET=$(openssl rand -hex 32)" > /etc/authelia/secrets.env
           echo "AUTHELIA_SESSION_SECRET=$(openssl rand -hex 32)" >> /etc/authelia/secrets.env
           echo "AUTHELIA_STORAGE_ENCRYPTION_KEY=$(openssl rand -hex 32)" >> /etc/authelia/secrets.env
-          echo "AUTHELIA_SESSION_DOMAIN={{ pillar.get('argus_sso_domain', 'localhost') }}" >> /etc/authelia/secrets.env
           chmod 600 /etc/authelia/secrets.env
         fi
     - unless: test -f /etc/authelia/secrets.env
+
+# Generate a default admin user on first deploy. The random password is
+# stored at /etc/authelia/ADMIN_PASSWORD (mode 600) for the operator to
+# retrieve and then change after first login.
+argus-authelia-admin:
+  cmd.run:
+    - name: |
+        if [ ! -f /etc/authelia/users_database.yml ]; then
+          ADMIN_PASSWORD=$(openssl rand -base64 18 | tr -d '/+=' | head -c 16)
+          echo "$ADMIN_PASSWORD" > /etc/authelia/ADMIN_PASSWORD
+          chmod 600 /etc/authelia/ADMIN_PASSWORD
+          HASH=$(docker run --rm authelia/authelia:4.39.28 authelia crypto hash generate argon2 --password "$ADMIN_PASSWORD" 2>/dev/null | grep '^Digest:' | cut -d' ' -f2)
+          cat > /etc/authelia/users_database.yml <<YAML
+        # Managed by argus — Authelia file-based user database.
+        # Default admin password is in /etc/authelia/ADMIN_PASSWORD (change after first login).
+        # To add users: docker exec authelia authelia crypto hash generate argon2
+        users:
+          admin:
+            displayname: Argus Admin
+            email: admin@{{ pillar.get('argus_sso_domain', 'localhost') }}
+            password: "$HASH"
+            groups:
+              - admins
+              - dev
+        YAML
+          chmod 600 /etc/authelia/users_database.yml
+        fi
+    - unless: test -f /etc/authelia/users_database.yml
+    - require:
+      - cmd: argus-authelia-secrets
 
 argus-authelia-config:
   file.managed:
     - name: /etc/authelia/configuration.yml
     - source: salt://argus/authelia/configuration.yml
-    - makedirs: True
-    - replace: False
-
-argus-authelia-users:
-  file.managed:
-    - name: /etc/authelia/users_database.yml
-    - source: salt://argus/authelia/users_database.yml
     - makedirs: True
     - replace: False
 
@@ -572,6 +610,7 @@ argus-authelia-up:
     - require:
       - file: argus-authelia-compose
       - cmd: argus-authelia-secrets
+      - cmd: argus-authelia-admin
 `
 
 const autheliaCompose = `services:
@@ -583,7 +622,7 @@ const autheliaCompose = `services:
       - /etc/authelia/redis:/data
 
   authelia:
-    image: authelia/authelia:latest
+    image: authelia/authelia:4.39.28
     container_name: authelia
     restart: unless-stopped
     env_file:
@@ -596,15 +635,19 @@ const autheliaCompose = `services:
       - redis
 `
 
-// Authelia reads secrets and the session domain from environment variables
-// (AUTHELIA_JWT_SECRET, AUTHELIA_SESSION_SECRET, AUTHELIA_STORAGE_ENCRYPTION_KEY,
-// AUTHELIA_SESSION_DOMAIN) provided by /etc/authelia/secrets.env.
+// Authelia 4.38+ configuration. Secrets come from environment variables
+// (see /etc/authelia/secrets.env) using the modern env var names:
+//
+//	AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET
+//	AUTHELIA_SESSION_SECRET
+//	AUTHELIA_STORAGE_ENCRYPTION_KEY
+//
+// The session domain and portal URL are set via Jinja pillars below.
 const autheliaConfig = `# Managed by argus — Authelia configuration.
 # Secrets come from environment variables (see /etc/authelia/secrets.env).
 theme: auto
 server:
-  host: 0.0.0.0
-  port: 9091
+  address: "tcp://0.0.0.0:9091/"
 log:
   level: info
 session:
@@ -612,7 +655,10 @@ session:
   same_site: lax
   expiration: 1h
   inactivity: 5m
-  remember_me_duration: 1M
+  remember_me: 1M
+  cookies:
+    - domain: {{ pillar.get('argus_sso_domain', 'localhost') }}
+      authelia_url: {{ pillar.get('argus_sso_portal', 'https://auth.' + pillar.get('argus_sso_domain', 'localhost')) }}
   redis:
     host: redis
     port: 6379
@@ -623,27 +669,12 @@ authentication_backend:
   file:
     path: /config/users_database.yml
 access_control:
-  # MVP default: any logged-in user may access SSO-flagged services.
-  # Refine with rules per domain as needed.
   default_policy: one_factor
 notifier:
   filesystem:
     filename: /config/notification.txt
 `
 
-const autheliaUsers = `# Managed by argus — Authelia file-based user database.
-# Add users below; generate password hashes on the node with:
-#   docker exec authelia authelia crypto hash generate argon2
-# Example:
-# users:
-#   alice:
-#     displayname: Alice
-#     email: alice@example.com
-#     password: "$argon2id$v=19$m=65536,t=3,p=4$..."
-#     groups:
-#       - admins
-users: {}
-`
 const stepcaSLS = `# Managed by argus — step-ca private CA with ACME provisioner.
 # The smallstep/step-ca entrypoint self-initializes the CA on first start
 # (empty /home/step volume) using the DOCKER_STEPCA_INIT_* environment.
