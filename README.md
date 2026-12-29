@@ -5,6 +5,8 @@
 [![Go Report Card](https://goreportcard.com/badge/github.com/alytaphoenix/argus)](https://goreportcard.com/report/github.com/alytaphoenix/argus)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+![argus header](.github/header.gif)
+
 A keyboard-first terminal UI for managing a Proxmox VE homelab, plus a
 Prometheus exporter and an MCP server for AI agents.
 
