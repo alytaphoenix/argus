@@ -113,7 +113,7 @@ func catalog() []Formula {
 				"init.sls":     technitiumSLS,
 				"compose.yaml": technitiumCompose,
 			},
-			Docs: "Runs technitium/dns-server with DNS on :53 and the admin UI on :5380. Configure zones before switching clients to it.",
+			Docs: "Runs technitium/dns-server with DNS on :53, the admin UI on :5380 and the DoH-HTTP backend on :8053 (put it behind a TLS-terminating reverse proxy such as Traefik — see docs/homepage.md). Configure zones before switching clients to it.",
 		},
 		{
 			ID:          "uptime-kuma",
@@ -372,6 +372,7 @@ const technitiumCompose = `services:
       - "53:53/tcp"
       - "53:53/udp"
       - "5380:5380/tcp"
+      - "8053:8053/tcp"
     volumes:
       - technitium-config:/etc/dns
 volumes:

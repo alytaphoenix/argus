@@ -136,8 +136,11 @@ model   = ""  # leave empty for default (claude-sonnet-4-6)
 # Get your API token: Technitium admin → Settings → API Keys
 # Env vars: TECHNITIUM_URL, TECHNITIUM_TOKEN
 [technitium]
-url   = "http://dns.yourdomain.com:5380"
-token = ""  # API token from Technitium admin panel
+url     = "http://dns.yourdomain.com:5380"
+token   = ""  # API token from Technitium admin panel
+# Optional DNS-over-HTTPS endpoint (e.g. https://dns.yourdomain.com/dns-query).
+# Enables the one-tap Apple encrypted-DNS profile on the homepage /dns page.
+#doh_url = "https://dns.yourdomain.com/dns-query"
 
 # Smallstep step-ca — optional; enables CA health check in Services screen
 # fingerprint: run `step ca fingerprint` on the CA host

@@ -207,8 +207,9 @@ type TrueNASConfig struct {
 
 // TechnitiumConfig configures the Technitium DNS server integration.
 type TechnitiumConfig struct {
-	URL   string `toml:"url"`   // e.g. http://dns.local:5380
-	Token string `toml:"token"` // API token from Technitium admin panel
+	URL    string `toml:"url"`     // e.g. http://dns.local:5380
+	Token  string `toml:"token"`   // API token from Technitium admin panel
+	DoHURL string `toml:"doh_url"` // optional DNS-over-HTTPS endpoint, e.g. https://dns.example.com/dns-query — enables the Apple encrypted-DNS profile on the homepage /dns page
 }
 
 // StepCAConfig configures the Smallstep step-ca integration.
