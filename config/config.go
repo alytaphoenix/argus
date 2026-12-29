@@ -39,6 +39,7 @@ type Config struct {
 	Tunnel        TunnelConfig        `toml:"tunnel"`
 	SSO           SSOConfig           `toml:"sso"`
 	Homepage      HomepageConfig      `toml:"homepage"`
+	Recipes       RecipesConfig       `toml:"recipes"`
 }
 
 // PlexConfig configures the Plex Media Server integration.
@@ -248,6 +249,12 @@ type SSOConfig struct {
 	Portal string `toml:"portal"`
 	// Domain is the session cookie domain; defaults to globals.domain.
 	Domain string `toml:"domain"`
+	// Node is the salt minion running Authelia; defaults to the salt master
+	// minion. Used by `argus sso` user-management commands.
+	Node string `toml:"node"`
+	// UsersPath is the path to users_database.yml on the node; defaults to
+	// /etc/authelia/users_database.yml.
+	UsersPath string `toml:"users_path"`
 }
 
 // HomepageConfig configures the dynamic homelab index page server.
@@ -654,4 +661,22 @@ insecure = %v
 `, secretDesc, keychainKey, host, authField, authValue, insecure)
 	content += fmt.Sprintf("\n[defaults]\nci_ssh_key = %q\n", ciSSHKey)
 	return os.WriteFile(path, []byte(content), 0o600)
+}
+
+// RecipesConfig configures the recipe servers argus can browse and install
+// shareable stack recipes from. Each server is any static HTTP(S) host
+// serving an index.json plus one .toml file per recipe. Dir optionally points
+// at a local recipe repository directory (which may be a git checkout): the
+// TUI wizard scans it like a server, and stacks created in the wizard are
+// published into it automatically.
+type RecipesConfig struct {
+	Dir     string               `toml:"dir"` // local recipe repo directory, ~ expanded
+	Servers []RecipeServerConfig `toml:"servers"`
+}
+
+// RecipeServerConfig is one recipe source in config.toml.
+type RecipeServerConfig struct {
+	Name  string `toml:"name"`  // short label, e.g. "local" or "community"
+	URL   string `toml:"url"`   // base URL serving index.json, e.g. "https://recipes.example.com"
+	Token string `toml:"token"` // optional bearer token for private servers
 }

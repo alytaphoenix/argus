@@ -29,10 +29,12 @@ Usage:
   argus config       Launch the interactive config editor
   argus bootstrap    Inspect/apply the Salt platform bootstrap
   argus stack        List/show/init/apply declarative service stacks
+  argus recipe       Browse/install/publish shareable stack recipes
   argus vm           List guests or destroy a stopped guest
   argus truenas      Configure/manage TrueNAS (datasets, services, NFS)
   argus inventory    Generate a markdown inventory doc (live Proxmox + local DB)
   argus homepage     Serve/build the dynamic homelab index page
+  argus sso          Manage Authelia SSO users (list, passwd, add, remove, ui)
   argus help <cmd>   Show help for a command
   argus --version    Print the version
   argus --help       Show this help
@@ -69,6 +71,8 @@ func main() {
 					fmt.Print(bootstrapUsage)
 				case "stack":
 					fmt.Print(stackUsage)
+				case "recipe":
+					fmt.Print(recipeUsage)
 				case "vm":
 					fmt.Print(vmUsage)
 				case "truenas":
@@ -77,6 +81,8 @@ func main() {
 					fmt.Print(inventoryUsage)
 				case "homepage":
 					fmt.Print(homepageUsage)
+				case "sso":
+					fmt.Print(ssoUsage)
 				default:
 					fmt.Fprintf(os.Stderr, "argus: unknown command %q\n\n%s\n", os.Args[2], usage)
 					os.Exit(2)
@@ -100,6 +106,9 @@ func main() {
 		case "stack":
 			runStack(os.Args[2:])
 			os.Exit(0)
+		case "recipe":
+			runRecipe(os.Args[2:])
+			os.Exit(0)
 		case "vm":
 			runVM(os.Args[2:])
 			os.Exit(0)
@@ -111,6 +120,9 @@ func main() {
 			os.Exit(0)
 		case "homepage":
 			runHomepage(os.Args[2:])
+			os.Exit(0)
+		case "sso":
+			runSSO(os.Args[2:])
 			os.Exit(0)
 		default:
 			fmt.Fprintf(os.Stderr, "argus: unknown command %q\n\n%s\n", os.Args[1], usage)

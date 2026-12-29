@@ -39,6 +39,7 @@ const (
 	KeyBazarrAPIKey    = "bazarr_api_key"
 	KeyOverseerrAPIKey = "overseerr_api_key"
 	KeyTautulliAPIKey  = "tautulli_api_key"
+	KeySSOUserPrefix   = "sso_user_" // + username, e.g. sso_user_admin
 )
 
 // AllKeys returns every global credential key stored under the argus service.
@@ -60,6 +61,13 @@ func AllKeys() []string {
 // The actual password for node "pve1" is stored as "ssh_node_pve1".
 func SSHNodeKey(node string) string {
 	return "ssh_node_" + node
+}
+
+// SSOUserKey returns the keyring key for an SSO user's password.
+// The password for user "admin" is stored as "sso_user_admin".
+// Dynamic per-user keys are not included in AllKeys (like SSHNodeKey).
+func SSOUserKey(username string) string {
+	return KeySSOUserPrefix + username
 }
 
 func Save(key, value string) error {

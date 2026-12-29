@@ -6,6 +6,22 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **SSO user management** — new `argus sso` command suite for managing
+  Authelia users without touching config files on the node:
+  - `argus sso ui` — interactive TUI (list users, reset passwords, add/remove)
+  - `argus sso users` — list all users
+  - `argus sso passwd <user>` — reset password (generates secure random,
+    saves to keychain)
+  - `argus sso add-user [flags] <user>` — add a new user
+  - `argus sso remove-user <user>` — remove a user (with confirmation)
+  - Passwords use an unambiguous charset (no 0/O, 1/l/I) and are saved to
+    the macOS Keychain under `sso_user_<username>`.
+  - New `[sso] node` and `[sso] users_path` config options.
+  - New `sso` package with test coverage for parsing, rendering,
+    password generation, and username validation.
+
 ### Fixed
 
 - **Tunnel wiring** now fixes config file ownership after writing. The
@@ -52,6 +68,29 @@ alytaphoen s004     -      Thu12       5 omp wiring run would write
 ## [0.4.0] - 2026-12-28
 
 ### Added
+
+- **Local recipe repo dir**: `[recipes] dir` points at a local recipe
+  repository directory (which may be a git checkout). The TUI new-service
+  wizard scans it fresh from disk on open and lists its recipes in the picker
+  under `local repo`; saving or applying a created service publishes it into
+  the dir automatically (overwrite-confirmed, index.json rebuilt, repo-sourced
+  recipes not re-published, publish failures non-fatal). The CLI honors the
+  dir too — `argus recipe list/show/install` treat it as a `local repo`
+  source alongside HTTP servers.
+
+- **Shareable stack recipes**: a recipe is a full stack definition plus a
+  `[recipe]` metadata block (author, version, app, tags, notes), published on
+  any static HTTP(S) server as `index.json` + one `.toml` per recipe. New
+  `argus recipe` command group: `servers`, `list [TERM]`, `show NAME`,
+  `install NAME [--force] [--target MINION]` (sha256-verified against the
+  index, name-mismatch and path-traversal refused, never auto-applies), and
+  `publish NAME --dir DIR` (writes the recipe file and rebuilds `index.json`
+  for serving or syncing). Servers are configured as `[[recipes.servers]]`
+  entries with an optional bearer token. The TUI new-service wizard fetches
+  configured servers' indexes on open and lists their recipes in the app
+  picker; selecting one downloads it and switches the wizard to recipe mode
+  (pick a target, review the full multi-service TOML, save/apply). See
+  docs/recipes.md.
 
 - A **new-service wizard** in the TUI: press `n` on the Services tab to create
   a service end to end. Pick an app from the built-in catalog (Sonarr, Radarr,
