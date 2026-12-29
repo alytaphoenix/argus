@@ -6,6 +6,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- The **stepca** formula survived its first real deployment: the image is
+  pinned to `smallstep/step-ca:0.30.2` (0.31.x breaks ACME against Traefik,
+  smallstep/certificates#2917), the state directory is owned by UID 1000 so
+  the unprivileged `step` entrypoint user can write to it, and the compose
+  file is rendered inline via Jinja with `argus_ca_name`, `argus_ca_dns_names`,
+  `argus_ca_dns`, and `argus_ca_extra_hosts` pillars — the last renders
+  compose `extra_hosts` entries so ACME HTTP-01 validation targets resolve
+  from inside the container when local zones do not. See
+  [docs/service-wiring.md](docs/service-wiring.md#step-ca-acme) for the
+  full deployment notes (Traefik trust via an `SSL_CERT_FILE` bundle on the
+  scratch-based image, fingerprint handling).
+
 ## [0.4.0] - 2026-12-28
 
 ### Added

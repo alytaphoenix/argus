@@ -212,11 +212,12 @@ func catalog() []Formula {
 			States:      []string{"argus.stepca"},
 			Health:      &Health{TCP: "127.0.0.1:9000", Path: "/health"},
 			Files: map[string]string{
-				"init.sls":     stepcaSLS,
-				"compose.yaml": stepcaCompose,
+				"init.sls": stepcaSLS,
 			},
 			Docs: "Runs smallstep/step-ca with an ACME provisioner on :9000; the container self-initializes on first " +
-				"start (password auto-generated into /etc/stepca/secrets/password). After installing: trust " +
+				"start (password auto-generated into /etc/stepca/secrets/password). Pillars: argus_ca_name, " +
+				"argus_ca_dns_names (SANs for the CA cert, default localhost), argus_ca_dns (container resolver, " +
+				"needed when local zones only resolve via your internal DNS). After installing: trust " +
 				"/etc/stepca/certs/root_ca.crt in the Traefik container, then set [stepca] url=https://<host>:9000 " +
 				"and acme_provisioner=acme in argus and press `W` — services get automatic certificates.",
 		},
@@ -643,60 +644,71 @@ const autheliaUsers = `# Managed by argus — Authelia file-based user database.
 #       - admins
 users: {}
 `
-
 const stepcaSLS = `# Managed by argus — step-ca private CA with ACME provisioner.
 # The smallstep/step-ca entrypoint self-initializes the CA on first start
 # (empty /home/step volume) using the DOCKER_STEPCA_INIT_* environment.
-# Override the CA name / DNS names with the argus_ca_name / argus_ca_dns_names
-# pillars, or edit /opt/argus/stepca/.env and re-run compose up -d.
+# Pillars:
+#   argus_ca_name       CA name (default "Argus Homelab CA")
+#   argus_ca_dns_names  SANs for the CA certificate (default "localhost");
+#                       include every name/IP clients use to reach the CA
+#   argus_ca_dns        container DNS resolver (optional); set this to your
+#                       internal DNS server when local zones (used by ACME
+#                       HTTP-01 challenges) do not resolve publicly
+#   argus_ca_extra_hosts list of "fqdn=ip" entries added to the container's
+#                       /etc/hosts — use this when ACME validation targets
+#                       (your service FQDNs) cannot resolve via DNS at all
 include:
   - argus.docker
 
+# The smallstep/step-ca image runs as the unprivileged "step" user (UID 1000),
+# so the state directory and secrets must be owned by it.
+/etc/stepca:
+  file.directory:
+    - user: 1000
+    - group: 1000
+    - mode: 750
+
 /etc/stepca/secrets:
   file.directory:
-    - makedirs: True
+    - user: 1000
+    - group: 1000
     - mode: 700
 
 argus-stepca-password:
   cmd.run:
-    - name: openssl rand -hex 32 > /etc/stepca/secrets/password && chmod 600 /etc/stepca/secrets/password
+    - name: openssl rand -hex 32 > /etc/stepca/secrets/password && chmod 600 /etc/stepca/secrets/password && chown 1000:1000 /etc/stepca/secrets/password
     - unless: test -f /etc/stepca/secrets/password
-
-argus-stepca-env:
-  file.managed:
-    - name: /opt/argus/stepca/.env
-    - makedirs: True
-    - contents: |
-        STEPCA_INIT_NAME={{ pillar.get('argus_ca_name', 'Argus Homelab CA') }}
-        STEPCA_DNS_NAMES={{ pillar.get('argus_ca_dns_names', 'localhost') }}
 
 argus-stepca-compose:
   file.managed:
     - name: /opt/argus/stepca/compose.yaml
-    - source: salt://argus/stepca/compose.yaml
     - makedirs: True
+    - contents: |
+        services:
+          step-ca:
+            # Pinned: step-ca 0.31.x breaks ACME with Traefik's client
+            # (smallstep/certificates#2917: TLS bad record MAC on challenge
+            # POSTs); 0.30.2 works.
+            image: smallstep/step-ca:0.30.2
+            container_name: step-ca
+            restart: unless-stopped
+            environment:
+              - DOCKER_STEPCA_INIT_NAME={{ pillar.get('argus_ca_name', 'Argus Homelab CA') }}
+              - DOCKER_STEPCA_INIT_DNS_NAMES={{ pillar.get('argus_ca_dns_names', 'localhost') }}
+              - DOCKER_STEPCA_INIT_PASSWORD_FILE=/home/step/secrets/password
+              - DOCKER_STEPCA_INIT_ACME=true
+{% if pillar.get('argus_ca_dns', '') %}            dns: {{ pillar.get('argus_ca_dns') }}
+{% endif %}{% if pillar.get('argus_ca_extra_hosts', []) %}            extra_hosts:
+{% for h in pillar.get('argus_ca_extra_hosts', []) %}              - "{{ h }}"
+{% endfor %}{% endif %}            volumes:
+              - /etc/stepca:/home/step
+            ports:
+              - "9000:9000"
 
 argus-stepca-up:
   cmd.run:
     - name: docker compose -f /opt/argus/stepca/compose.yaml up -d
     - require:
       - file: argus-stepca-compose
-      - file: argus-stepca-env
       - cmd: argus-stepca-password
-`
-
-const stepcaCompose = `services:
-  step-ca:
-    image: smallstep/step-ca:latest
-    container_name: step-ca
-    restart: unless-stopped
-    environment:
-      - DOCKER_STEPCA_INIT_NAME=${STEPCA_INIT_NAME:-Argus Homelab CA}
-      - DOCKER_STEPCA_INIT_DNS_NAMES=${STEPCA_DNS_NAMES:-localhost}
-      - DOCKER_STEPCA_INIT_PASSWORD_FILE=/home/step/secrets/password
-      - DOCKER_STEPCA_INIT_ACME=true
-    volumes:
-      - /etc/stepca:/home/step
-    ports:
-      - "9000:9000"
 `

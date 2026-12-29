@@ -122,14 +122,39 @@ The container self-initializes on first start; the CA password is generated
 into `/etc/stepca/secrets/password` and the root certificate lands at
 `/etc/stepca/certs/root_ca.crt`.
 
+Deployment notes from real homelab rollouts:
+
+- **Image is pinned to `smallstep/step-ca:0.30.2`.** 0.31.x breaks the ACME
+  protocol against Traefik (smallstep/certificates#2917: `bad record MAC` on
+  challenge POSTs, `expected POST-as-GET` on authz polls). Do not bump to
+  `:latest` without re-testing issuance.
+- **State directory is owned by UID 1000** (`user: 1000`, `group: 1000` in the
+  SLS) because the container entrypoint runs as the unprivileged `step` user;
+  root-owned `/etc/stepca` puts the container in a restart loop.
+- **ACME validation targets must resolve from inside the step-ca container.**
+  When the host's local zone (e.g. `phoenix.arpa` on Technitium) does not
+  resolve for containers (UDP hairpin to host-published :53 fails), set the
+  `argus_ca_extra_hosts` pillar to a list of `fqdn=ip` entries — the formula
+  renders them as compose `extra_hosts` so HTTP-01 validation reaches Traefik.
+  `argus_ca_dns_names` (SANs for the CA's own TLS cert) and `argus_ca_dns`
+  (upstream resolvers) are also supported.
+
 Two follow-ups on the node:
 
 1. **Trust the root in Traefik** so its ACME client accepts the CA's TLS
-   certificate — copy `/etc/stepca/certs/root_ca.crt` into the Traefik
-   container's trust store (e.g. mount it and run `update-ca-certificates`),
-   then `docker restart traefik`.
-2. **Point argus at the CA** — set `[stepca] url = "https://<host>:9000"`
-   and `acme_provisioner = "acme"` (config editor → Certificates section).
+   certificate. The `traefik:v3` image is scratch-based (no shell, no
+   `update-ca-certificates`), and Go reads `SSL_CERT_FILE` *instead of* the
+   system bundle — so build a combined bundle on the host (system roots +
+   `/etc/stepca/certs/root_ca.crt`), mount it via the existing `/etc/traefik`
+   volume, set `SSL_CERT_FILE=/etc/traefik/certs/ca-bundle.crt` in the Traefik
+   compose `environment:`, and **recreate** the container (`docker compose up
+   -d`; `docker restart` preserves the old env).
+2. **Point argus at the CA** — set `[stepca] url = "https://<host>:9000"`,
+   `acme_provisioner = "acme"`, and `root_fingerprint` to the root's DER
+   SHA-256 (lowercase, no colons) from
+   `step certificate fingerprint /etc/stepca/certs/root_ca.crt` on the CA
+   host — never hand-transcribe it; compute it programmatically. The config
+   editor's Certificates section can fill these in.
 
 If you run step-ca yourself instead, create an ACME provisioner on the CA
 host:
