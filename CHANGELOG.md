@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-29
+
 ### Added
 
 - **SSO user management** — new `argus sso` command suite for managing
@@ -22,15 +24,47 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - New `sso` package with test coverage for parsing, rendering,
     password generation, and username validation.
 
+- **Local recipe repo dir**: `[recipes] dir` points at a local recipe
+  repository directory (which may be a git checkout). The TUI new-service
+  wizard scans it fresh from disk on open and lists its recipes in the picker
+  under `local repo`; saving or applying a created service publishes it into
+  the dir automatically (overwrite-confirmed, index.json rebuilt, repo-sourced
+  recipes not re-published, publish failures non-fatal). The CLI honors the
+  dir too — `argus recipe list/show/install` treat it as a `local repo`
+  source alongside HTTP servers.
+
+- **Shareable stack recipes**: a recipe is a full stack definition plus a
+  `[recipe]` metadata block (author, version, app, tags, notes), published on
+  any static HTTP(S) server as `index.json` + one `.toml` per recipe. New
+  `argus recipe` command group: `servers`, `list [TERM]`, `show NAME`,
+  `install NAME [--force] [--target MINION]` (sha256-verified against the
+  index, name-mismatch and path-traversal refused, never auto-applies), and
+  `publish NAME --dir DIR` (writes the recipe file and rebuilds `index.json`
+  for serving or syncing). Servers are configured as `[[recipes.servers]]`
+  entries with an optional bearer token. The TUI new-service wizard fetches
+  configured servers' indexes on open and lists their recipes in the app
+  picker; selecting one downloads it and switches the wizard to recipe mode
+  (pick a target, review the full multi-service TOML, save/apply). See
+  docs/recipes.md.
+
+- A **new-service wizard** in the TUI: press `n` on the Services tab to create
+  a service end to end. Pick an app from the built-in catalog (Sonarr, Radarr,
+  Plex, Jellyfin, Nextcloud, Gitea, Grafana, Uptime Kuma, Vaultwarden,
+  Portainer, Homepage, and the rest of the *arr apps) or a generic image, choose
+  an existing Salt minion or a new VM to provision, review the generated stack
+  TOML (edit it in `$EDITOR` before applying if you like), then save and apply.
+  Applying registers the published endpoints in the service registry, so the
+  service immediately appears under Services with health checks and DNS/Traefik
+  wiring. The generated file lands in `~/.config/argus/stacks/`, so every
+  default the wizard chose can be changed later with an editor or
+  `argus stack`. The apply path is shared with `argus stack apply` through the
+  new `stackrun` package, so the TUI and CLI can never drift apart.
+
 ### Fixed
 
 - **Tunnel wiring** now fixes config file ownership after writing. The
   cloudflared distroless image runs as UID 65532 (nonroot), but salt writes
-  files as root — without the chown, the next  9:13  up 35 days, 21:45, 3 users, load averages: 2.84 3.04 2.92
-USER       TTY      FROM    LOGIN@  IDLE WHAT
-alytaphoen console  -      23Nov26 35days -
-alytaphoen s000     -      01Dec26 3days omp
-alytaphoen s004     -      Thu12       5 omp wiring run would write
+  files as root — without the chown, the next wiring run would write
   config.yml as root and cloudflared would fail with "permission denied"
   on restart. ApplyTunnel now chowns the config directory to 65532:65532
   after writing, matching the container user.
@@ -68,42 +102,6 @@ alytaphoen s004     -      Thu12       5 omp wiring run would write
 ## [0.4.0] - 2026-12-28
 
 ### Added
-
-- **Local recipe repo dir**: `[recipes] dir` points at a local recipe
-  repository directory (which may be a git checkout). The TUI new-service
-  wizard scans it fresh from disk on open and lists its recipes in the picker
-  under `local repo`; saving or applying a created service publishes it into
-  the dir automatically (overwrite-confirmed, index.json rebuilt, repo-sourced
-  recipes not re-published, publish failures non-fatal). The CLI honors the
-  dir too — `argus recipe list/show/install` treat it as a `local repo`
-  source alongside HTTP servers.
-
-- **Shareable stack recipes**: a recipe is a full stack definition plus a
-  `[recipe]` metadata block (author, version, app, tags, notes), published on
-  any static HTTP(S) server as `index.json` + one `.toml` per recipe. New
-  `argus recipe` command group: `servers`, `list [TERM]`, `show NAME`,
-  `install NAME [--force] [--target MINION]` (sha256-verified against the
-  index, name-mismatch and path-traversal refused, never auto-applies), and
-  `publish NAME --dir DIR` (writes the recipe file and rebuilds `index.json`
-  for serving or syncing). Servers are configured as `[[recipes.servers]]`
-  entries with an optional bearer token. The TUI new-service wizard fetches
-  configured servers' indexes on open and lists their recipes in the app
-  picker; selecting one downloads it and switches the wizard to recipe mode
-  (pick a target, review the full multi-service TOML, save/apply). See
-  docs/recipes.md.
-
-- A **new-service wizard** in the TUI: press `n` on the Services tab to create
-  a service end to end. Pick an app from the built-in catalog (Sonarr, Radarr,
-  Plex, Jellyfin, Nextcloud, Gitea, Grafana, Uptime Kuma, Vaultwarden,
-  Portainer, Homepage, and the rest of the *arr apps) or a generic image, choose
-  an existing Salt minion or a new VM to provision, review the generated stack
-  TOML (edit it in `$EDITOR` before applying if you like), then save and apply.
-  Applying registers the published endpoints in the service registry, so the
-  service immediately appears under Services with health checks and DNS/Traefik
-  wiring. The generated file lands in `~/.config/argus/stacks/`, so every
-  default the wizard chose can be changed later with an editor or
-  `argus stack`. The apply path is shared with `argus stack apply` through the
-  new `stackrun` package, so the TUI and CLI can never drift apart.
 
 - Stacks can confine one container to a VPN. `[[service]]` gained
   `network_mode` (`host`, `none`, `bridge`, or `service:<id>`), `cap_add`, and
