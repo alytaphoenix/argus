@@ -6,6 +6,25 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-29
+
+### Added
+
+- **DNS device onboarding on the homepage**: `GET /dns` serves a
+  connect-your-device page (server address, per-platform manual instructions,
+  router-DHCP recommendation) and `GET /dns/apple.mobileconfig` generates an
+  Apple configuration profile on the fly — an encrypted-DNS (DoH) payload
+  plus the step-ca root certificate — so iPhones and iPads install the
+  homelab DNS in one tap (link or QR code). Enabled with the new
+  `[technitium] doh_url` option; the step-ca client gained `RootPEM` for
+  embedding the root. New `dnsprofile` package renders the profile.
+- **Technitium formula publishes the DoH-HTTP backend port**
+  (`8053:8053/tcp`) so Technitium's DNS-over-HTTP endpoint can sit behind a
+  TLS-terminating reverse proxy. `docs/homepage.md` gained a server-side
+  enablement guide: DoH-HTTP settings + reverse-proxy ACL, the DNS record
+  for the DoH hostname, the Traefik route, and the step-ca `extra_hosts`
+  entry needed for the ACME HTTP-01 challenge.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added
