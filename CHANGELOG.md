@@ -8,6 +8,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Tunnel wiring** now fixes config file ownership after writing. The
+  cloudflared distroless image runs as UID 65532 (nonroot), but salt writes
+  files as root — without the chown, the next  9:13  up 35 days, 21:45, 3 users, load averages: 2.84 3.04 2.92
+USER       TTY      FROM    LOGIN@  IDLE WHAT
+alytaphoen console  -      23Nov26 35days -
+alytaphoen s000     -      01Dec26 3days omp
+alytaphoen s004     -      Thu12       5 omp wiring run would write
+  config.yml as root and cloudflared would fail with "permission denied"
+  on restart. ApplyTunnel now chowns the config directory to 65532:65532
+  after writing, matching the container user.
+
 - The **traefik** formula now renders its compose file inline via Jinja with
   an `argus_traefik_ssl_cert_file` pillar that sets `SSL_CERT_FILE` inside the
   container. Previously the compose was a static file, so re-applying the
@@ -41,6 +52,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [0.4.0] - 2026-12-28
 
 ### Added
+
+- A **new-service wizard** in the TUI: press `n` on the Services tab to create
+  a service end to end. Pick an app from the built-in catalog (Sonarr, Radarr,
+  Plex, Jellyfin, Nextcloud, Gitea, Grafana, Uptime Kuma, Vaultwarden,
+  Portainer, Homepage, and the rest of the *arr apps) or a generic image, choose
+  an existing Salt minion or a new VM to provision, review the generated stack
+  TOML (edit it in `$EDITOR` before applying if you like), then save and apply.
+  Applying registers the published endpoints in the service registry, so the
+  service immediately appears under Services with health checks and DNS/Traefik
+  wiring. The generated file lands in `~/.config/argus/stacks/`, so every
+  default the wizard chose can be changed later with an editor or
+  `argus stack`. The apply path is shared with `argus stack apply` through the
+  new `stackrun` package, so the TUI and CLI can never drift apart.
 
 - Stacks can confine one container to a VPN. `[[service]]` gained
   `network_mode` (`host`, `none`, `bridge`, or `service:<id>`), `cap_add`, and

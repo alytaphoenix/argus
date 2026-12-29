@@ -177,8 +177,8 @@ func TestApplyTunnelWritesConfigAndRestarts(t *testing.T) {
 	if err := ApplyTunnel(context.Background(), client, services, o, "master"); err != nil {
 		t.Fatalf("ApplyTunnel: %v", err)
 	}
-	if len(recorded) != 2 {
-		t.Fatalf("expected 2 salt calls (write + restart), got %d: %v", len(recorded), recorded)
+	if len(recorded) != 3 {
+		t.Fatalf("expected 3 salt calls (write + chown + restart), got %d: %v", len(recorded), recorded)
 	}
 	// First call writes the config via base64; decode and verify content.
 	writeCmd := recorded[0]
@@ -197,8 +197,11 @@ func TestApplyTunnelWritesConfigAndRestarts(t *testing.T) {
 	if !strings.Contains(encoded, "hostname: sonarr.home.arpa") || !strings.Contains(encoded, "tunnel: abc-123") {
 		t.Errorf("written config missing expected rules:\n%s", encoded)
 	}
-	if !strings.Contains(recorded[1], "docker restart cloudflared") {
-		t.Errorf("second call should restart cloudflared, got: %s", recorded[1])
+	if !strings.Contains(recorded[1], "chown") {
+		t.Errorf("second call should chown config dir for container user, got: %s", recorded[1])
+	}
+	if !strings.Contains(recorded[2], "docker restart cloudflared") {
+		t.Errorf("third call should restart cloudflared, got: %s", recorded[2])
 	}
 }
 

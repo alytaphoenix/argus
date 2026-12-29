@@ -141,6 +141,17 @@ func ApplyTunnel(ctx context.Context, salt *api.SaltClient, services []db.Servic
 	if err := salt.WriteFileMode(ctx, o.Node, cfgPath, TunnelConfigYAML(services, o), 0o600); err != nil {
 		return fmt.Errorf("write tunnel config: %w", err)
 	}
+	// The cloudflared distroless image runs as UID 65532 (nonroot), not root.
+	// Salt writes files as root, so fix ownership to match the container user
+	// or cloudflared will fail with "permission denied" on the next restart.
+	// The config directory is the parent of cfgPath; chown the whole directory
+	// so the credentials file is covered too.
+	cfgDir := path.Dir(cfgPath)
+	if _, err := salt.RunCmd(ctx, o.Node, "chown -R 65532:65532 "+cfgDir+" 2>/dev/null || true"); err != nil {
+		// Non-fatal: the file may already be correctly owned (e.g. on a
+		// token-mode tunnel that was manually switched to config-mode).
+		_ = err
+	}
 	if _, err := salt.RunCmd(ctx, o.Node, "docker restart "+TunnelContainerName); err != nil {
 		return fmt.Errorf("restart cloudflared: %w", err)
 	}
