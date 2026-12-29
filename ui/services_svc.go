@@ -500,6 +500,10 @@ func (m ServicesModel) handleSvcTab(key string) (ServicesModel, tea.Cmd) {
 		m.svcFocus = 0
 		m.svcFields[m.svcFocus].Focus()
 		return m, nil
+	case "n":
+		// New-service wizard: generate a stack from the app catalog (or a
+		// generic image), target a minion or a new VM, then save and apply.
+		return m, func() tea.Msg { return openServiceNewMsg{} }
 	case "ctrl+t":
 		m.pickingTemplate = true
 		m.templateCursor = 0
@@ -972,7 +976,7 @@ func (m ServicesModel) svcHelpString() string {
 	if m.pickingTemplate {
 		return "  ↑/↓ navigate · enter apply · esc cancel"
 	}
-	hint := "  ↑/↓ navigate · a add · ctrl+t template · d delete · t tunnel · s sso · r health-check · p provision/register · D discover"
+	hint := "  ↑/↓ navigate · a add · n new service · ctrl+t template · d delete · t tunnel · s sso · r health-check · p provision/register · D discover"
 	if m.saltClient != nil && m.masterMinion != "" {
 		hint += " · w wire · W wire all · P preflight"
 	}

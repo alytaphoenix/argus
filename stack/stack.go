@@ -64,6 +64,10 @@ type Definition struct {
 	// and install a Salt minion on it before applying the stack.
 	Provision *Provision `toml:"provision"`
 
+	// Recipe, when present, carries sharing metadata that turns the stack
+	// into a publishable recipe. Renderers ignore it.
+	Recipe *RecipeMeta `toml:"recipe"`
+
 	// Source is the file the definition was loaded from (empty for built-ins).
 	Source string `toml:"-"`
 }
@@ -233,6 +237,11 @@ func (d Definition) ValidateWith(lookup SecretLookup) error {
 	if d.Provision != nil {
 		if err := d.Provision.Validate(d.Target); err != nil {
 			return fmt.Errorf("provision: %w", err)
+		}
+	}
+	if d.Recipe != nil {
+		if err := d.Recipe.Validate(); err != nil {
+			return fmt.Errorf("recipe: %w", err)
 		}
 	}
 	if d.PUID < 0 || d.PGID < 0 {

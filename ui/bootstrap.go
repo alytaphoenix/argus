@@ -80,26 +80,32 @@ func (m BootstrapModel) Init() tea.Cmd {
 }
 
 func (m BootstrapModel) manager() (*bootstrap.Manager, error) {
-	host := hostFromURL(m.cfg.Host)
+	return newBootstrapManager(m.cfg, m.client, m.salt, m.registry, m.sshPassword)
+}
+
+// newBootstrapManager builds the bootstrap.Manager every apply path in the
+// TUI uses (platform formulas and stack applies). SSH settings come from
+// [bootstrap] with [globals] fallbacks; Salt settings derive from [salt] via
+// ResolveSaltAPI, with the conventional "proxmox" master ID and
+// https://<host>:8000 API URL as defaults.
+func newBootstrapManager(cfg config.Config, client *api.Client, salt *api.SaltClient, registry *formula.Registry, sshPassword string) (*bootstrap.Manager, error) {
+	host := hostFromURL(cfg.Host)
 	if host == "" {
 		return nil, fmt.Errorf("Proxmox host is not configured")
 	}
-	user := m.cfg.Bootstrap.SSHUser
+	user := cfg.Bootstrap.SSHUser
 	if user == "" {
 		user = "root"
 	}
-	key := m.cfg.Bootstrap.SSHKey
+	key := cfg.Bootstrap.SSHKey
 	if key == "" {
-		key = m.cfg.Globals.SSHKey
+		key = cfg.Globals.SSHKey
 	}
-	runner, err := bootstrap.NewSSHRunner(host, user, key, m.sshPassword)
+	runner, err := bootstrap.NewSSHRunner(host, user, key, sshPassword)
 	if err != nil {
 		return nil, err
 	}
-	// Salt settings derive from [salt] via ResolveSaltAPI; [bootstrap]
-	// salt_* fields are optional overrides. MasterID falls back to the
-	// conventional "proxmox" when nothing is configured.
-	resolved := m.cfg.ResolveSaltAPI()
+	resolved := cfg.ResolveSaltAPI()
 	masterID := resolved.MasterID
 	if masterID == "" {
 		masterID = "proxmox"
@@ -110,7 +116,7 @@ func (m BootstrapModel) manager() (*bootstrap.Manager, error) {
 		apiURL = "https://" + ip + ":8000"
 	}
 	apiUser := resolved.APIUser
-	return bootstrap.NewManager(runner, m.client, m.salt, m.registry, masterID, apiURL, apiUser, m.cfg.Salt.Password, ip)
+	return bootstrap.NewManager(runner, client, salt, registry, masterID, apiURL, apiUser, cfg.Salt.Password, ip)
 }
 
 func (m BootstrapModel) loadCmd() tea.Cmd {

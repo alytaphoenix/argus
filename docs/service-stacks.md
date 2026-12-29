@@ -20,6 +20,38 @@ TUI, `argus bootstrap`, and `argus stack`. A user file with the same name as a
 built-in stack replaces it, which is how you customize the built-in `servarr`
 stack without editing the binary.
 
+## Creating a service from the TUI
+
+Press `n` on the **Services** tab to open the new-service wizard. It walks
+through five steps:
+
+1. **Pick an app** — a filterable catalog of common self-hosted apps (Sonarr,
+   Radarr, Lidarr, Prowlarr, Bazarr, Whisparr, qBittorrent, Plex, Jellyfin,
+   Nextcloud, Gitea, Grafana, Uptime Kuma, Vaultwarden, Portainer, Homepage)
+   with known-good images, ports, and health probes pre-filled, or **Generic
+   container…** for anything else (name, image, port, health path).
+2. **Choose a target** — any accepted Salt minion (the service runs as a
+   Docker container on that host), or **New VM**, which adds a `[provision]`
+   block: argus creates the VM on Proxmox, installs a Salt minion, accepts its
+   key, and only then applies the stack.
+3. **Provision form** (new VM only) — pre-filled from `[defaults]` in
+   `config.toml` (cores, memory, disk, storage, bridge, cloud-init user,
+   ipconfig, nameserver, SSH public key); change anything before continuing.
+4. **Options** — stack name, install root, optional media root (mounted at
+   `/data`), PUID/PGID, and timezone, all pre-filled with defaults.
+5. **Review** — the exact stack TOML that will be written. `enter` saves and
+   applies, `s` saves only, `e` saves and opens the file in `$EDITOR` (the
+   edited file is re-validated and reloaded when the editor exits), `↑/↓`
+   scrolls.
+
+The generated file is written to `~/.config/argus/stacks/<name>.toml` either
+way, so every default the wizard chose can be changed later with an editor or
+`argus stack`. Applying runs the same orchestration as `argus stack apply`
+(the shared `stackrun` package): plan, provision the target if declared, apply
+the Salt state, record the run, and register each published endpoint in the
+service registry — so the service shows up under **Services** immediately with
+health checks and can be wired for DNS/Traefik. Re-applying is idempotent.
+
 ## Commands
 
 ```bash

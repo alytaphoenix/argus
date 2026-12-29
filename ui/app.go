@@ -43,6 +43,7 @@ const (
 	screenRunbooks
 	screenAlertRoutes
 	screenLifecycle
+	screenServiceNew
 )
 
 type App struct {
@@ -83,6 +84,7 @@ type App struct {
 	profiles       ProfilesModel
 	metrics        MetricsModel
 	services       ServicesModel
+	serviceNew     ServiceNewModel
 	resize         ResizeModel
 	pxe            PXEModel
 	security       SecurityModel
@@ -311,6 +313,8 @@ func sectionOf(s screenID) screenID {
 		return screenSalt
 	case screenNomadDetail:
 		return screenNomad
+	case screenServiceNew:
+		return screenServices
 	default:
 		return s
 	}
@@ -354,6 +358,8 @@ func (a App) screenCapturesTab() bool {
 		return a.metrics.capturesKeys()
 	case screenServices:
 		return a.services.capturesKeys()
+	case screenServiceNew:
+		return a.serviceNew.capturesKeys()
 	case screenPXE:
 		return a.pxe.capturesKeys()
 	case screenSecurity:
@@ -525,6 +531,7 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.profiles.width, a.profiles.height = msg.Width, msg.Height
 		a.metrics.width, a.metrics.height = msg.Width, msg.Height
 		a.services.width, a.services.height = msg.Width, msg.Height
+		a.serviceNew.width, a.serviceNew.height = msg.Width, msg.Height
 		a.resize.width, a.resize.height = msg.Width, msg.Height
 		a.pxe.width, a.pxe.height = msg.Width, msg.Height
 		a.security.width, a.security.height = msg.Width, msg.Height
@@ -807,6 +814,28 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Section chosen in the ctrl+p palette (the palette closes itself).
 		return a.switchSection(msg.screen)
 
+	case openServiceNewMsg:
+		// The Services screen asked for the new-service wizard.
+		a.navigate(screenServiceNew, true)
+		a.serviceNew = NewServiceNewModel(a.client, a.saltClient, a.database, a.cfg, a.sshPassword)
+		a.serviceNew.width, a.serviceNew.height = a.width, a.height
+		return a, a.serviceNew.Init()
+
+	case serviceCreatedMsg:
+		// The wizard applied a stack successfully: return to where the user
+		// came from (the Services screen) and reload the registry so the new
+		// endpoints are visible immediately.
+		if n := len(a.navStack); n > 0 {
+			prev := a.navStack[n-1]
+			a.navStack = a.navStack[:n-1]
+			a.screen = prev
+		} else {
+			a.screen = screenServices
+		}
+		var cmd tea.Cmd
+		a.services, cmd = a.services.Update(svcReloadMsg{})
+		return a, cmd
+
 	case backMsg:
 		// Pop the back-stack first: drill-down navigation (nodes → guests →
 		// detail, minion → detail, …) pushes, so esc/b returns to where the
@@ -945,6 +974,8 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.metrics, cmd = a.metrics.Update(msg)
 	case screenServices:
 		a.services, cmd = a.services.Update(msg)
+	case screenServiceNew:
+		a.serviceNew, cmd = a.serviceNew.Update(msg)
 	case screenResize:
 		a.resize, cmd = a.resize.Update(msg)
 	case screenPXE:
@@ -1098,6 +1129,8 @@ func (a App) View() string {
 		content = a.metrics.View()
 	case screenServices:
 		content = a.services.View()
+	case screenServiceNew:
+		content = a.serviceNew.View()
 	case screenResize:
 		content = a.resize.View()
 	case screenPXE:

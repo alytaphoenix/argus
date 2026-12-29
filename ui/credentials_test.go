@@ -3,6 +3,7 @@ package ui
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -252,7 +253,7 @@ func TestVMKeyImportRejectsBlankWithoutTouchingConfig(t *testing.T) {
 	if msg.err == nil {
 		t.Fatal("a blank paste must be an error, not a delete")
 	}
-	if msg.cfg != (config.Config{}) {
+	if !reflect.DeepEqual(msg.cfg, config.Config{}) {
 		t.Errorf("a failed import must not hand the App a new config: %+v", msg.cfg)
 	}
 	if loaded, err := config.Load(); err != nil || loaded.Defaults.CISSHKey != existing {

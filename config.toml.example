@@ -308,3 +308,22 @@ insecure = false
 url     = "http://192.168.1.50:8181"
 api_key = ""  # leave empty — Keychain via Keys screen wins over this value
 insecure = false
+
+# Shareable recipe servers: any static HTTP(S) host serving index.json plus
+# one .toml file per recipe. Browse with `argus recipe list`, install with
+# `argus recipe install NAME`, or pick recipes in the TUI new-service wizard.
+# See docs/recipes.md.
+#
+# Optional local recipe repo directory: the wizard scans it like a server and
+# publishes services you create into it automatically. May be a git checkout.
+#[recipes]
+#dir = "~/argus-recipes"
+
+#[[recipes.servers]]
+#name  = "local"
+#url   = "http://192.168.0.10:8080"
+#token = ""          # optional bearer token for private servers
+#
+#[[recipes.servers]]
+#name = "community"
+#url  = "https://recipes.example.com"

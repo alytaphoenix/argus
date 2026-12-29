@@ -1,4 +1,4 @@
-package main
+package stackrun
 
 import (
 	"strings"
@@ -264,14 +264,14 @@ func TestStackProvisionDryRun(t *testing.T) {
 		Target:    "phoenix-hermes",
 		Provision: &stack.Provision{Node: "proxmox", VMID: 104, Name: "phoenix-hermes"},
 	}
-	line, err := stackProvisionDryRun(nil, &bootstrap.Manager{}, def)
+	line, err := ProvisionDryRun(nil, &bootstrap.Manager{}, def)
 	if err != nil {
-		t.Fatalf("stackProvisionDryRun: %v", err)
+		t.Fatalf("ProvisionDryRun: %v", err)
 	}
 	if !strings.HasPrefix(line, "would provision phoenix-hermes on proxmox (vmid 104)") {
 		t.Fatalf("unexpected dry-run line: %q", line)
 	}
-	none, err := stackProvisionDryRun(nil, &bootstrap.Manager{}, stack.Definition{Name: "plain"})
+	none, err := ProvisionDryRun(nil, &bootstrap.Manager{}, stack.Definition{Name: "plain"})
 	if err != nil || none != "" {
 		t.Fatalf("stack without provision returned %q, %v", none, err)
 	}

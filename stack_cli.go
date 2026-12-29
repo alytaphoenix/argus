@@ -18,6 +18,7 @@ import (
 	"github.com/alytaphoenix/argus/formula"
 	gkr "github.com/alytaphoenix/argus/keyring"
 	"github.com/alytaphoenix/argus/stack"
+	"github.com/alytaphoenix/argus/stackrun"
 )
 
 const stackUsage = `Usage:
@@ -354,41 +355,8 @@ func runStackApply(args []string) {
 		fmt.Fprintf(os.Stderr, "argus stack: %v\n", err)
 		os.Exit(1)
 	}
-	mgr.DryRun = *dryRun
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
-
-	plan, err := mgr.Plan(ctx, []string{name})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "argus stack plan: %v\n", err)
-		os.Exit(1)
-	}
-	fmt.Printf("Stack %s → minion %s (%d service(s), install root %s)\n",
-		name, f.TargetMinion, len(def.Services), def.InstallRoot)
-	for _, step := range plan.Steps {
-		fmt.Printf("  [%-5s] %s: %s\n", step.Status, step.Title, step.Detail)
-	}
-	if *dryRun {
-		if line, err := stackProvisionDryRun(ctx, mgr, *def); err != nil {
-			fmt.Fprintf(os.Stderr, "argus stack: %v\n", err)
-			os.Exit(1)
-		} else if line != "" {
-			fmt.Println("  " + line)
-		}
-		fmt.Println("\nDry run: no files or containers changed.")
-		return
-	}
-
-	// A stack with a [provision] block creates its own minion first. This is
-	// skipped when the target key is already accepted (idempotent re-apply).
-	provisionLog, err := ensureStackTarget(ctx, mgr, cfg, *def)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "argus stack apply: %v\n", err)
-		os.Exit(1)
-	}
-	for _, line := range provisionLog {
-		fmt.Println("  " + line)
-	}
 
 	database, dbErr := db.Open()
 	if dbErr != nil {
@@ -398,35 +366,32 @@ func runStackApply(args []string) {
 	if database != nil {
 		defer database.Close()
 	}
-	runID := int64(0)
-	if database != nil {
-		runID, _ = database.SaveBootstrapRun(db.BootstrapRun{
-			Host: host, Mode: "stack", Status: "running", StartedAt: time.Now(),
-		})
-	}
-	run, err := mgr.Apply(ctx, []string{name})
+
+	fmt.Printf("Stack %s → minion %s (%d service(s), install root %s)\n",
+		name, f.TargetMinion, len(def.Services), def.InstallRoot)
+	res, err := stackrun.Apply(ctx, *def, stackrun.Options{
+		Manager:  mgr,
+		Config:   cfg,
+		Database: database,
+		Host:     host,
+		DryRun:   *dryRun,
+		Log:      func(line string) { fmt.Println("  " + line) },
+		PlanHook: func(plan bootstrap.Plan) {
+			for _, step := range plan.Steps {
+				fmt.Printf("  [%-5s] %s: %s\n", step.Status, step.Title, step.Detail)
+			}
+		},
+	})
 	if err != nil {
-		if database != nil && runID != 0 {
-			_ = database.UpdateBootstrapRun(runID, "failed", "", err.Error())
-		}
 		fmt.Fprintf(os.Stderr, "argus stack apply: %v\n", err)
 		os.Exit(1)
 	}
-	for _, line := range run.Log {
-		fmt.Println("  " + line)
-	}
-	if database != nil {
-		if runID != 0 {
-			all := append(append([]string{}, provisionLog...), run.Log...)
-			_ = database.UpdateBootstrapRun(runID, "success", strings.Join(all, "\n"), "")
+	if *dryRun {
+		if res.DryRunLine != "" {
+			fmt.Println("  " + res.DryRunLine)
 		}
-		for _, applied := range run.AppliedTargets {
-			_ = database.SaveFormulaInstallation(db.FormulaInstallation{
-				FormulaID: name, Target: applied.Target, State: applied.State,
-				Version: f.Version, Status: "applied", AppliedAt: time.Now(),
-			})
-		}
-		registerStackServices(database, def, cfg.Globals.Domain)
+		fmt.Println("\nDry run: no files or containers changed.")
+		return
 	}
 	fmt.Printf("Applied stack %s on %s\n", name, f.TargetMinion)
 }
@@ -622,36 +587,4 @@ func newCLIManager(cfg *config.Config, registry *formula.Registry) (*bootstrap.M
 		return nil, "", err
 	}
 	return mgr, host, nil
-}
-
-// registerStackServices makes installed stack endpoints visible to the
-// Services, health-check, DNS, and Plex/Servarr screens.
-func registerStackServices(database *db.DB, def *stack.Definition, domain string) {
-	if database == nil || def == nil {
-		return
-	}
-	existing, _ := database.Services()
-	host := def.Target
-	if domain != "" {
-		host = def.Target + "." + domain
-	}
-	for _, svc := range def.Services {
-		if svc.Port == 0 {
-			continue
-		}
-		duplicate := false
-		for _, row := range existing {
-			if row.Port == svc.Port && strings.EqualFold(row.Host, host) {
-				duplicate = true
-				break
-			}
-		}
-		if duplicate {
-			continue
-		}
-		_, _ = database.SaveService(db.Service{
-			Name: svc.Name, Node: def.Node, Host: host, Port: svc.Port,
-			Scheme: "http", Notes: "stack " + def.Name, Enabled: true,
-		})
-	}
 }

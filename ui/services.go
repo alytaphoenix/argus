@@ -313,6 +313,11 @@ func (m ServicesModel) Update(msg tea.Msg) (ServicesModel, tea.Cmd) {
 		return m, nil
 	}
 
+	// Reload request (e.g. the new-service wizard just registered endpoints).
+	if _, ok := msg.(svcReloadMsg); ok {
+		return m, m.loadAll()
+	}
+
 	// Per-tab message dispatch — each tab file implements updateXxx(msg) (ServicesModel, tea.Cmd, bool)
 	if m2, cmd, ok := m.updateSvc(msg); ok {
 		return m2, cmd

@@ -1,4 +1,4 @@
-package main
+package stackrun
 
 import (
 	"context"
@@ -33,11 +33,11 @@ var (
 	cpuTypePattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9,._+-]*$`)
 )
 
-// ensureStackTarget provisions the guest a stack declares in [provision] and
+// EnsureTarget provisions the guest a stack declares in [provision] and
 // makes it a Salt minion. It is a no-op when the target minion's key is
 // already accepted, so applying the same stack twice never recreates a VM.
 // Returned lines are human-readable log entries; they never contain secrets.
-func ensureStackTarget(ctx context.Context, mgr *bootstrap.Manager, cfg *config.Config, def stack.Definition) ([]string, error) {
+func EnsureTarget(ctx context.Context, mgr *bootstrap.Manager, cfg *config.Config, def stack.Definition) ([]string, error) {
 	if def.Provision == nil {
 		return nil, nil
 	}
@@ -182,9 +182,9 @@ func ensureStackTarget(ctx context.Context, mgr *bootstrap.Manager, cfg *config.
 	return log, nil
 }
 
-// stackProvisionDryRun describes what apply would create without changing
+// ProvisionDryRun describes what apply would create without changing
 // anything. It returns "" when the target is already a Salt minion.
-func stackProvisionDryRun(ctx context.Context, mgr *bootstrap.Manager, def stack.Definition) (string, error) {
+func ProvisionDryRun(ctx context.Context, mgr *bootstrap.Manager, def stack.Definition) (string, error) {
 	if def.Provision == nil || mgr == nil {
 		return "", nil
 	}
