@@ -81,7 +81,7 @@ func Apply(ctx context.Context, def stack.Definition, opts Options) (*Result, er
 
 	// A stack with a [provision] block creates its own minion first. This is
 	// skipped when the target key is already accepted (idempotent re-apply).
-	provisionLog, err := EnsureTarget(ctx, mgr, opts.Config, def)
+	provisionLog, err := EnsureTarget(ctx, mgr, opts.Config, def, opts.Database)
 	res.ProvisionLog = provisionLog
 	for _, line := range provisionLog {
 		log(line)

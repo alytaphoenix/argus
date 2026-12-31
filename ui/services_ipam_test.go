@@ -144,18 +144,29 @@ func TestIPAMFormValidation(t *testing.T) {
 func TestIPAMConflictDetectionSurfacesInView(t *testing.T) {
 	m, database := newIPAMTestModel(t)
 
-	// Subnet + an assignment that conflicts with an observed service host.
+	// Subnet + an assignment that conflicts with an observed host identity.
 	if _, err := database.SaveSubnet(db.Subnet{CIDR: "192.168.0.0/24", Name: "lan"}); err != nil {
 		t.Fatalf("SaveSubnet: %v", err)
 	}
 	if _, err := database.SaveIPAssignment(db.IPAssignment{IP: "192.168.0.20", Hostname: "sonarr"}); err != nil {
 		t.Fatalf("SaveIPAssignment: %v", err)
 	}
-	// A tracked service observing the same IP under a different name.
+	// A tracked service observing the same IP under a different name is NOT
+	// a conflict: services share their host machine's IP by design.
 	if _, err := database.SaveService(db.Service{
 		Name: "Radarr", Host: "192.168.0.20", Port: 7878, Scheme: "http", Enabled: true,
 	}); err != nil {
 		t.Fatalf("SaveService: %v", err)
+	}
+	// A provisioned VM observing the assigned IP under a different hostname
+	// IS a real mismatch (host identity, not a service name).
+	if err := database.RecordProvisionedVM(db.ProvisionedVM{
+		VMID: 101, Name: "other-box", Node: "proxmox", VMType: "qemu",
+	}); err != nil {
+		t.Fatalf("RecordProvisionedVM: %v", err)
+	}
+	if err := database.UpdateVMStatus(101, "running", "192.168.0.20", "qemu"); err != nil {
+		t.Fatalf("UpdateVMStatus: %v", err)
 	}
 	// An assignment outside every subnet.
 	if _, err := database.SaveIPAssignment(db.IPAssignment{IP: "10.9.9.9", Hostname: "stray"}); err != nil {
@@ -170,7 +181,7 @@ func TestIPAMConflictDetectionSurfacesInView(t *testing.T) {
 	if !strings.Contains(view, "Conflicts") {
 		t.Errorf("view should have a Conflicts section:\n%s", view)
 	}
-	if !strings.Contains(view, "observed as") && !strings.Contains(view, "Radarr") {
+	if !strings.Contains(view, "observed as") && !strings.Contains(view, "other-box") {
 		t.Errorf("view should surface the observed mismatch:\n%s", view)
 	}
 }

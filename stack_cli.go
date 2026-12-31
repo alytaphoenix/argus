@@ -394,6 +394,11 @@ func runStackApply(args []string) {
 		return
 	}
 	fmt.Printf("Applied stack %s on %s\n", name, f.TargetMinion)
+	if database != nil {
+		_, _ = database.RecordSaltApply(db.SaltApplyEvent{
+			Minion: f.TargetMinion, States: f.StateName(), Success: true, TriggeredAt: time.Now(),
+		})
+	}
 }
 
 // stackRegistryWithTarget loads the registry and optionally overrides the

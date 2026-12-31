@@ -118,3 +118,23 @@ WHERE zone=? ORDER BY name, type`, zone)
 	}
 	return out, rows.Err()
 }
+
+// DNSRecordsAll returns every cached DNS record across zones.
+func (d *DB) DNSRecordsAll() ([]DNSCacheRecord, error) {
+	rows, err := d.sql.Query(`
+SELECT id,zone,name,type,value,ttl,synced_at FROM dns_records_cache
+ORDER BY zone, name, type`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DNSCacheRecord
+	for rows.Next() {
+		var r DNSCacheRecord
+		if err := rows.Scan(&r.ID, &r.Zone, &r.Name, &r.Type, &r.Value, &r.TTL, &r.SyncedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}

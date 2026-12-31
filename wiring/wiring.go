@@ -4,12 +4,17 @@ package wiring
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/url"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/alytaphoenix/argus/api"
 	"github.com/alytaphoenix/argus/config"
@@ -25,6 +30,12 @@ const (
 	DefaultStaticPath = "/etc/traefik/traefik.yml"
 	// DefaultTokenPath is the root-only Technitium token file on the master.
 	DefaultTokenPath = "/etc/argus/technitium.token"
+	// DefaultCABundlePath is the CA bundle Traefik uses as SSL_CERT_FILE for
+	// its ACME client (system roots + the private CA root). Advertised via
+	// pillar argus_traefik_ssl_cert_file so the traefik formula sets the env.
+	DefaultCABundlePath = "/etc/traefik/certs/ca-bundle.crt"
+	// DefaultCARootPath is the step-ca root certificate on the master.
+	DefaultCARootPath = "/etc/stepca/certs/root_ca.crt"
 	// CertResolverName is the Traefik certificate resolver argus configures.
 	CertResolverName = "stepca"
 )
@@ -55,6 +66,25 @@ type Options struct {
 	// SSO protects flagged services with forward-auth via an Authelia-style
 	// identity provider.
 	SSO SSOOptions
+
+	// DoHURL is the DNS-over-HTTPS endpoint (from [technitium] doh_url). Its
+	// hostname is a platform FQDN served by Traefik and must resolve inside
+	// the step-ca container for ACME challenges.
+	DoHURL string
+
+	// CAHosts are additional FQDNs served by Traefik (discovered from the
+	// dynamic route files on the master, including hand-written ones) that
+	// must resolve inside the step-ca container for ACME HTTP-01 challenges.
+	// Apply populates this before rendering the pillar.
+	CAHosts []string
+
+	// CABundlePath is the CA bundle Traefik uses as SSL_CERT_FILE for its
+	// ACME client. Apply ensures the bundle trusts the private CA root and
+	// clears this when it cannot; PillarData only emits
+	// argus_traefik_ssl_cert_file when ACME is configured and this is set.
+	CABundlePath string
+	// CARootPath is the step-ca root certificate on the master.
+	CARootPath string
 }
 
 // FromConfig builds wiring options from the loaded argus configuration.
@@ -77,6 +107,7 @@ func FromConfig(cfg *config.Config) Options {
 		DNSToken:     strings.TrimSpace(cfg.Technitium.Token),
 		IngressIP:    ingress,
 		ACMEURL:      cfg.StepCA.ACMEEndpoint(),
+		DoHURL:       strings.TrimSpace(cfg.Technitium.DoHURL),
 		Tunnel:       TunnelFromConfig(cfg, cfg.Salt.MasterMinion, cfg.Globals.Domain),
 		SSO:          SSOFromConfig(cfg, cfg.Globals.Domain),
 	}
@@ -101,6 +132,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.TokenPath == "" {
 		o.TokenPath = DefaultTokenPath
+	}
+	if o.CARootPath == "" {
+		o.CARootPath = DefaultCARootPath
 	}
 	return o
 }
@@ -199,8 +233,52 @@ func serviceEntries(services []db.Service, o Options) []serviceEntry {
 	return out
 }
 
-// PillarData is the inline pillar passed to state.apply. Using an inline
-// override avoids requiring argus_services in /srv/pillar/top.sls.
+// caExtraHosts returns "fqdn=ip" entries for the step-ca container's
+// /etc/hosts (pillar argus_ca_extra_hosts). step-ca must resolve every name
+// Traefik serves a certificate for, otherwise the ACME HTTP-01 challenge
+// fails and the certificate is never issued or renewed. The set is the union
+// of: registry services with certs enabled, platform FQDNs from config (SSO
+// portal, DoH endpoint), and extra FQDNs discovered from the master's
+// Traefik route files (o.CAHosts, which includes hand-written routes).
+func caExtraHosts(services []db.Service, o Options) []string {
+	ip := strings.TrimSpace(o.IngressIP)
+	seen := make(map[string]string) // fqdn -> ip
+	add := func(fqdn, target string) {
+		fqdn = strings.TrimSpace(fqdn)
+		if fqdn == "" {
+			return
+		}
+		if target = strings.TrimSpace(target); target == "" {
+			target = ip
+		}
+		if target == "" {
+			return
+		}
+		if _, dup := seen[fqdn]; !dup {
+			seen[fqdn] = target
+		}
+	}
+	for _, e := range serviceEntries(services, o) {
+		if e.cert && e.fqdn != "" {
+			add(e.fqdn, e.dnsValue)
+		}
+	}
+	add(hostFromURL(o.SSO.Portal), ip)
+	add(hostFromURL(o.DoHURL), ip)
+	for _, h := range o.CAHosts {
+		add(h, ip)
+	}
+	out := make([]string, 0, len(seen))
+	for fqdn, target := range seen {
+		out = append(out, fqdn+"="+target)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// PillarData is the inline pillar passed to state.apply. Apply also writes
+// the same data to /srv/pillar/argus_services.sls plus a top.sls so formula
+// applies (which do not pass an inline pillar) see the same keys.
 func PillarData(services []db.Service, o Options) map[string]interface{} {
 	o = o.withDefaults()
 	tokenFile := ""
@@ -223,7 +301,7 @@ func PillarData(services []db.Service, o Options) map[string]interface{} {
 			"sso":       e.sso,
 		}
 	}
-	return map[string]interface{}{
+	data := map[string]interface{}{
 		"technitium_url":        o.DNSURL,
 		"technitium_token_file": tokenFile,
 		"traefik_ingress":       o.IngressIP,
@@ -235,6 +313,38 @@ func PillarData(services []db.Service, o Options) map[string]interface{} {
 		"sso_verify_url":        o.SSO.VerifyURL(),
 		"services":              svcMap,
 	}
+	// Formula states read these with pillar.get(key, default); an explicit
+	// empty value would override the default, so only set non-empty keys.
+	if v := hostFromURL(o.DNSURL); v != "" {
+		data["argus_ca_dns"] = v
+	}
+	if v := caDNSNames(o); v != "" {
+		data["argus_ca_dns_names"] = v
+	}
+	if v := caExtraHosts(services, o); len(v) > 0 {
+		data["argus_ca_extra_hosts"] = v
+	}
+	if v := strings.TrimSpace(o.SSO.Domain); v != "" {
+		data["argus_sso_domain"] = v
+	}
+	if v := strings.TrimSpace(o.SSO.Portal); v != "" {
+		data["argus_sso_portal"] = v
+	}
+	if o.ACMEURL != "" && strings.TrimSpace(o.CABundlePath) != "" {
+		data["argus_traefik_ssl_cert_file"] = o.CABundlePath
+	}
+	return data
+}
+
+// caDNSNames returns the SAN list for the step-ca root certificate
+// (pillar argus_ca_dns_names): localhost plus the ingress address clients
+// use to reach the CA. Only used when the CA self-initializes.
+func caDNSNames(o Options) string {
+	ip := strings.TrimSpace(o.IngressIP)
+	if ip == "" {
+		return ""
+	}
+	return "localhost," + ip
 }
 
 // Pillar renders /srv/pillar/argus_services.sls for operators who prefer the
@@ -252,6 +362,27 @@ func Pillar(services []db.Service, o Options) string {
 	fmt.Fprintf(&b, "traefik_static_path: %q\n", data["traefik_static_path"])
 	fmt.Fprintf(&b, "stepca_cert_resolver: %q\n", data["stepca_cert_resolver"])
 	fmt.Fprintf(&b, "sso_verify_url: %q\n", data["sso_verify_url"])
+	if v, ok := data["argus_ca_dns"]; ok {
+		fmt.Fprintf(&b, "argus_ca_dns: %q\n", v)
+	}
+	if v, ok := data["argus_ca_dns_names"]; ok {
+		fmt.Fprintf(&b, "argus_ca_dns_names: %q\n", v)
+	}
+	if v, ok := data["argus_ca_extra_hosts"]; ok {
+		b.WriteString("argus_ca_extra_hosts:\n")
+		for _, h := range v.([]string) {
+			fmt.Fprintf(&b, "  - %q\n", h)
+		}
+	}
+	if v, ok := data["argus_sso_domain"]; ok {
+		fmt.Fprintf(&b, "argus_sso_domain: %q\n", v)
+	}
+	if v, ok := data["argus_sso_portal"]; ok {
+		fmt.Fprintf(&b, "argus_sso_portal: %q\n", v)
+	}
+	if v, ok := data["argus_traefik_ssl_cert_file"]; ok {
+		fmt.Fprintf(&b, "argus_traefik_ssl_cert_file: %q\n", v)
+	}
 	b.WriteString("traefik_static_config: |\n")
 	for _, line := range strings.Split(strings.TrimRight(StaticConfig(o), "\n"), "\n") {
 		fmt.Fprintf(&b, "  %s\n", line)
@@ -308,8 +439,36 @@ func Apply(ctx context.Context, salt *api.SaltClient, services []db.Service, o O
 		return "", fmt.Errorf("set [salt] master_minion to enable service wiring")
 	}
 
+	// Discover every FQDN Traefik currently serves (argus-managed and
+	// hand-written route files alike) so step-ca can resolve them for ACME
+	// HTTP-01 challenges. Without this, certificates for services added
+	// after the step-ca container was created are never issued.
+	o.CAHosts = discoverRouteFQDNs(ctx, salt, o)
+
+	// Ensure Traefik's ACME client trusts the private CA: the bundle must
+	// contain the step-ca root, and the traefik formula needs the pillar key
+	// to set SSL_CERT_FILE (the traefik:v3 image is scratch-based, so without
+	// it ACME calls to the private CA fail TLS verification). The bundle path
+	// is defaulted here — not in withDefaults — so a failed probe can clear
+	// it and PillarData then omits the key.
+	if o.ACMEURL != "" {
+		if o.CABundlePath == "" {
+			o.CABundlePath = DefaultCABundlePath
+		}
+		o.CABundlePath = ensureCABundle(ctx, salt, o)
+	} else {
+		o.CABundlePath = ""
+	}
+
 	pillarPath := path.Join(o.PillarBase, "argus_services.sls")
 	statePath := path.Join(o.StateBase, "services", "wiring.sls")
+
+	// Formula applies (argus bootstrap apply) do not pass an inline pillar,
+	// so the master needs a conventional pillar top file that includes
+	// argus_services. Never clobber an operator's own top.sls.
+	if err := ensurePillarTop(ctx, salt, o); err != nil {
+		return "", fmt.Errorf("write pillar top: %w", err)
+	}
 
 	// The pillar holds the static Traefik config and DNS/table metadata. It is
 	// root-readable only because it can reference the Technitium token path.
@@ -332,6 +491,210 @@ func Apply(ctx context.Context, salt *api.SaltClient, services []db.Service, o O
 		return jid, fmt.Errorf("apply tunnel: %w", err)
 	}
 	return jid, nil
+}
+
+// ensureCABundle makes sure the Traefik CA bundle on the master exists and
+// contains the step-ca root certificate, returning the bundle path — or ""
+// when no usable bundle can be ensured (callers then omit the pillar key).
+func ensureCABundle(ctx context.Context, salt *api.SaltClient, o Options) string {
+	bundle := o.CABundlePath
+	root := o.CARootPath
+	cmd := "set -e; mkdir -p " + path.Dir(bundle) + "; " +
+		"if [ ! -s " + bundle + " ] && [ -f " + root + " ]; then " +
+		"cat /etc/ssl/certs/ca-certificates.crt " + root + " > " + bundle + " 2>/dev/null || true; fi; " +
+		"line=$(sed -n '2p' " + root + " 2>/dev/null || true); " +
+		"if [ -n \"$line\" ] && ! grep -qF \"$line\" " + bundle + " 2>/dev/null; then cat " + root + " >> " + bundle + "; fi; " +
+		"test -s " + bundle + " && echo PRESENT || echo MISSING"
+	out, err := salt.RunCmd(ctx, o.MasterMinion, cmd)
+	if err != nil {
+		return ""
+	}
+	if strings.Contains(out, "PRESENT") {
+		return bundle
+	}
+	return ""
+}
+
+// discoverRouteFQDNs greps Host(`...`) rules from the master's dynamic
+// Traefik route files (argus-managed and hand-written alike).
+func discoverRouteFQDNs(ctx context.Context, salt *api.SaltClient, o Options) []string {
+	out, err := salt.RunCmd(ctx, o.MasterMinion,
+		"grep -hoE 'Host\\(`[^`]+`\\)' "+o.TraefikDir+"/*.yml 2>/dev/null | sort -u")
+	if err != nil {
+		return nil
+	}
+	return parseHostRules(out)
+}
+
+// ServedFQDNs returns every FQDN Traefik currently serves a certificate
+// for: cert-enabled registry services, platform names from config (SSO
+// portal, DoH endpoint), and names discovered from the master's route
+// files. Used by SyncStatus to know what to probe.
+func ServedFQDNs(ctx context.Context, salt *api.SaltClient, services []db.Service, o Options) []string {
+	o = o.withDefaults()
+	if salt != nil && o.Enabled() {
+		o.CAHosts = discoverRouteFQDNs(ctx, salt, o)
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, h := range caExtraHosts(services, o) {
+		fqdn, _, _ := strings.Cut(h, "=")
+		if fqdn != "" && !seen[fqdn] {
+			seen[fqdn] = true
+			out = append(out, fqdn)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// SyncStatus records the live state that wiring manages into the local
+// database: the TLS certificate served for every served FQDN (a served name
+// with no tracked certificate is a missing cert, e.g. a failed ACME
+// issuance) and the Technitium DNS record cache. Probing happens from the
+// caller's machine, so no private key material ever leaves the master.
+// Best-effort per item: individual failures are joined into the returned
+// error but do not stop the sync.
+func SyncStatus(ctx context.Context, salt *api.SaltClient, dns *api.TechnitiumClient, database *db.DB, services []db.Service, o Options) error {
+	if database == nil {
+		return fmt.Errorf("no database")
+	}
+	var errs []string
+
+	for _, fqdn := range ServedFQDNs(ctx, salt, services, o) {
+		cert, err := probeCertificate(fqdn)
+		if err != nil {
+			errs = append(errs, fqdn+": "+err.Error())
+			continue
+		}
+		if err := database.UpsertCertificate(cert); err != nil {
+			errs = append(errs, fqdn+": db: "+err.Error())
+		}
+	}
+
+	if dns != nil {
+		zones, err := dns.Zones(ctx)
+		if err != nil {
+			errs = append(errs, "dns zones: "+err.Error())
+		} else {
+			for _, z := range zones {
+				records, err := dns.Records(ctx, z.Name, "")
+				if err != nil {
+					errs = append(errs, "dns "+z.Name+": "+err.Error())
+					continue
+				}
+				cached := make([]db.DNSCacheRecord, 0, len(records))
+				for _, r := range records {
+					cached = append(cached, db.DNSCacheRecord{
+						Zone: z.Name, Name: r.Name, Type: r.Type, TTL: r.TTL,
+						Value: dnsRecordValue(r),
+					})
+				}
+				if err := database.SyncDNSRecords(z.Name, cached); err != nil {
+					errs = append(errs, "dns cache "+z.Name+": "+err.Error())
+				}
+			}
+		}
+	}
+
+	if len(errs) > 0 {
+		return fmt.Errorf("sync status: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// dnsRecordValue flattens a record's rdata to a single display value.
+func dnsRecordValue(r api.DNSRecord) string {
+	for _, v := range []string{r.RData.IPAddress, r.RData.CName, r.RData.Text, r.RData.Exchange} {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// probeCertificate fetches the leaf certificate served on fqdn:443. TLS
+// verification is intentionally skipped: the point is to record what is
+// actually served (including untrusted default certs), not to validate it.
+func probeCertificate(fqdn string) (db.Certificate, error) {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	conn, err := tls.DialWithDialer(dialer, "tcp", fqdn+":443", &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         fqdn,
+	})
+	if err != nil {
+		return db.Certificate{}, err
+	}
+	defer conn.Close()
+	state := conn.ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		return db.Certificate{}, fmt.Errorf("no peer certificate")
+	}
+	leaf := state.PeerCertificates[0]
+	sum := sha256.Sum256(leaf.Raw)
+	issuer := leaf.Issuer.CommonName
+	if issuer == "" {
+		issuer = leaf.Issuer.String()
+	}
+	return db.Certificate{
+		Host:        fqdn,
+		Port:        443,
+		CommonName:  leaf.Subject.CommonName,
+		SANNames:    strings.Join(leaf.DNSNames, " "),
+		Issuer:      issuer,
+		Serial:      leaf.SerialNumber.String(),
+		NotBefore:   leaf.NotBefore,
+		NotAfter:    leaf.NotAfter,
+		Fingerprint: hex.EncodeToString(sum[:]),
+		LastSeenAt:  time.Now(),
+	}, nil
+}
+
+// hostRuleRE matches Traefik Host(`fqdn`) rules in dynamic route files.
+var hostRuleRE = regexp.MustCompile("Host\\(`([^`]+)`\\)")
+
+// parseHostRules extracts the FQDNs from grep output of Host(`...`) rules.
+func parseHostRules(out string) []string {
+	seen := make(map[string]bool)
+	var out2 []string
+	for _, m := range hostRuleRE.FindAllStringSubmatch(out, -1) {
+		fqdn := strings.TrimSpace(m[1])
+		if fqdn != "" && !seen[fqdn] {
+			seen[fqdn] = true
+			out2 = append(out2, fqdn)
+		}
+	}
+	sort.Strings(out2)
+	return out2
+}
+
+// ensurePillarTop writes /srv/pillar/top.sls including argus_services for the
+// master minion, unless an operator-maintained top.sls already exists (one
+// whose first line is not our marker). Formula applies read pillar from
+// files, so without this top file the argus_ca_* / argus_sso_* keys would
+// not resolve during argus bootstrap apply.
+func ensurePillarTop(ctx context.Context, salt *api.SaltClient, o Options) error {
+	topPath := path.Join(o.PillarBase, "top.sls")
+	state, err := salt.RunCmd(ctx, o.MasterMinion,
+		"if [ ! -f "+topPath+" ]; then echo MISSING; elif head -1 "+topPath+" | grep -q 'argus-managed'; then echo OURS; else echo FOREIGN; fi")
+	if err != nil {
+		return err
+	}
+	// RunCmd prefixes output with "<minion>: "; strip it before comparing.
+	state = strings.TrimSpace(state)
+	if i := strings.Index(state, ": "); i >= 0 {
+		state = strings.TrimSpace(state[i+2:])
+	}
+	switch state {
+	case "FOREIGN":
+		return nil // operator-owned top.sls; leave it alone
+	case "MISSING", "OURS":
+	default:
+		return fmt.Errorf("unexpected top.sls probe result %q", state)
+	}
+	content := "# argus-managed — pillar top file; regenerated automatically\n" +
+		"base:\n  '" + o.MasterMinion + "':\n    - argus_services\n"
+	return salt.WriteFileMode(ctx, o.MasterMinion, topPath, content, 0o644)
 }
 
 // Slug converts a human service name into a DNS label.

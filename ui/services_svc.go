@@ -11,9 +11,24 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/alytaphoenix/argus/api"
+	"github.com/alytaphoenix/argus/config"
 	"github.com/alytaphoenix/argus/db"
 	"github.com/alytaphoenix/argus/wiring"
 )
+
+// syncStatusAfterWire records live certificate + DNS state into the local
+// database after a successful wiring apply, best-effort, so the registry
+// screens can show drift (missing certs, stale DNS) without re-querying
+// every integration on each render.
+func syncStatusAfterWire(saltClient *api.SaltClient, database *db.DB, cfg *config.Config, services []db.Service) {
+	if database == nil || cfg == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	dns := api.NewTechnitiumClient(cfg.Technitium)
+	_ = wiring.SyncStatus(ctx, saltClient, dns, database, services, wiring.FromConfig(cfg))
+}
 
 // ── Services tab ──────────────────────────────────────────────────────────────
 
@@ -321,6 +336,7 @@ func (m ServicesModel) wiringApplyCmd() tea.Cmd {
 		if err != nil {
 			return svcWiringAppliedMsg{err: err}
 		}
+		syncStatusAfterWire(saltClient, database, &cfg, services)
 		return svcWiringAppliedMsg{notice: "wiring dispatched — JID " + jid}
 	}
 }

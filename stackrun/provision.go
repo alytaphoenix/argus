@@ -14,6 +14,7 @@ import (
 	"github.com/alytaphoenix/argus/api"
 	"github.com/alytaphoenix/argus/bootstrap"
 	"github.com/alytaphoenix/argus/config"
+	"github.com/alytaphoenix/argus/db"
 	"github.com/alytaphoenix/argus/sshkey"
 	"github.com/alytaphoenix/argus/stack"
 )
@@ -37,7 +38,7 @@ var (
 // makes it a Salt minion. It is a no-op when the target minion's key is
 // already accepted, so applying the same stack twice never recreates a VM.
 // Returned lines are human-readable log entries; they never contain secrets.
-func EnsureTarget(ctx context.Context, mgr *bootstrap.Manager, cfg *config.Config, def stack.Definition) ([]string, error) {
+func EnsureTarget(ctx context.Context, mgr *bootstrap.Manager, cfg *config.Config, def stack.Definition, database *db.DB) ([]string, error) {
 	if def.Provision == nil {
 		return nil, nil
 	}
@@ -179,7 +180,33 @@ func EnsureTarget(ctx context.Context, mgr *bootstrap.Manager, cfg *config.Confi
 		return log, fmt.Errorf("provision: %w", err)
 	}
 	log = append(log, "minion "+p.MinionID+" is responding")
+	if database != nil {
+		recordProvisionedVM(database, vmid, p, def, ip)
+	}
 	return log, nil
+}
+
+// recordProvisionedVM stores a freshly provisioned guest in the local
+// database so inventory and IPAM conflict detection observe it. Best-effort
+// and idempotent per vmid: existing rows keep their history and only the
+// cached status/IP is refreshed.
+func recordProvisionedVM(database *db.DB, vmid int, p stack.Provision, def stack.Definition, ip string) {
+	exists := false
+	if vms, err := database.ProvisionedVMs(); err == nil {
+		for _, vm := range vms {
+			if vm.VMID == vmid {
+				exists = true
+				break
+			}
+		}
+	}
+	if !exists {
+		_ = database.RecordProvisionedVM(db.ProvisionedVM{
+			VMID: vmid, Name: p.Name, Node: p.Node, VMType: "qemu",
+			Notes: "provisioned by stack " + def.Name,
+		})
+	}
+	_ = database.UpdateVMStatus(vmid, "running", ip, "qemu")
 }
 
 // ProvisionDryRun describes what apply would create without changing

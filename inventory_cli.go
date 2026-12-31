@@ -12,6 +12,7 @@ import (
 	"github.com/alytaphoenix/argus/db"
 	"github.com/alytaphoenix/argus/inventory"
 	"github.com/alytaphoenix/argus/ipam"
+	"github.com/alytaphoenix/argus/wiring"
 )
 
 const inventoryUsage = `Usage: argus inventory [--out FILE] [--json] [--offline]
@@ -97,6 +98,12 @@ func buildInventoryInput(offline bool) (inventory.Input, error) {
 		if vms, err := database.ProvisionedVMs(); err == nil {
 			input.Provisioned = vms
 		}
+		if certs, err := database.Certificates(); err == nil {
+			input.Certificates = certs
+		}
+		if recs, err := database.DNSRecordsAll(); err == nil {
+			input.DNSRecords = recs
+		}
 		input.Conflicts = ipam.Detect(input.Subnets, input.Assignments, ipam.ObservedFromDB(database))
 	}
 
@@ -138,6 +145,26 @@ func buildInventoryInput(offline bool) (inventory.Input, error) {
 			ni.Guests = append(ni.Guests, gi)
 		}
 		input.Nodes = append(input.Nodes, ni)
+	}
+
+	// Best-effort: refresh the tracked certificate + DNS state from live
+	// sources so the document reflects reality, not just the last wiring
+	// apply. Failures are non-fatal — the cached rows still render.
+	if database != nil && cfg.Salt.URL != "" {
+		if saltClient, sErr := api.NewSaltClient(cfg.Salt); sErr == nil {
+			syncCtx, syncCancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer syncCancel()
+			dnsClient := api.NewTechnitiumClient(cfg.Technitium)
+			if sErr := wiring.SyncStatus(syncCtx, saltClient, dnsClient, database, input.Services, wiring.FromConfig(cfg)); sErr != nil {
+				fmt.Fprintf(os.Stderr, "argus inventory: status sync warning: %v\n", sErr)
+			}
+			if certs, cErr := database.Certificates(); cErr == nil {
+				input.Certificates = certs
+			}
+			if recs, rErr := database.DNSRecordsAll(); rErr == nil {
+				input.DNSRecords = recs
+			}
+		}
 	}
 	return input, nil
 }

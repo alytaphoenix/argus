@@ -71,6 +71,7 @@ func (m ServicesModel) wireAllCmd() tea.Cmd {
 		if err != nil {
 			return svcWiringAppliedMsg{err: err}
 		}
+		syncStatusAfterWire(saltClient, database, &cfg, services)
 		notice := fmt.Sprintf("wired %d service(s) — DNS + routes + certs dispatched (JID %s)", len(services), jid)
 		if warns := warnCount(report); warns > 0 {
 			notice += fmt.Sprintf(" · %d warning(s), P for details", warns)

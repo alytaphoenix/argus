@@ -111,20 +111,27 @@ func (s *Server) serveAppleProfile(w http.ResponseWriter, r *http.Request) {
 	if host == "" {
 		host = "dns server"
 	}
+	var serverAddrs []string
+	if s.ingressIP != "" {
+		serverAddrs = []string{s.ingressIP}
+	}
 	out, err := dnsprofile.RenderApple(dnsprofile.Params{
-		DisplayName: s.title + " DNS",
-		Identifier:  s.dnsIdentifier(),
-		Description: "Encrypted DNS for " + s.title + ". DNS server: " + host + " (port 53).",
-		DoHURL:      s.dohURL,
-		RootPEM:     rootPEM,
-		RootName:    s.title + " Root CA",
+		DisplayName:     s.title + " DNS",
+		Identifier:      s.dnsIdentifier(),
+		Description:     "Encrypted DNS for " + s.title + ". DNS server: " + host + " (port 53).",
+		DoHURL:          s.dohURL,
+		ServerAddresses: serverAddrs,
+		RootPEM:         rootPEM,
+		RootName:        s.title + " Root CA",
 	})
 	if err != nil {
 		http.Error(w, "profile error: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// Content-Type only: iOS Safari treats Content-Disposition: attachment as
+	// a plain file download (saved to Files) and never shows the
+	// "Profile Downloaded" install prompt, so the header must stay unset.
 	w.Header().Set("Content-Type", "application/x-apple-aspen-config")
-	w.Header().Set("Content-Disposition", `attachment; filename="homelab-dns.mobileconfig"`)
 	_, _ = w.Write(out)
 }
 

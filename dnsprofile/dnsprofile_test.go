@@ -41,10 +41,11 @@ func testRootPEM(t *testing.T) []byte {
 func validParams(t *testing.T) Params {
 	t.Helper()
 	return Params{
-		DisplayName: "Homelab DNS",
-		Identifier:  "argus.dns.example.com",
-		DoHURL:      "https://dns.example.com/dns-query",
-		RootPEM:     testRootPEM(t),
+		DisplayName:     "Homelab DNS",
+		Identifier:      "argus.dns.example.com",
+		DoHURL:          "https://dns.example.com/dns-query",
+		ServerAddresses: []string{"192.0.2.1"},
+		RootPEM:         testRootPEM(t),
 	}
 }
 
@@ -69,9 +70,24 @@ func TestRenderAppleValidPlist(t *testing.T) {
 		`<string>Homelab DNS</string>`,
 		`PayloadType`,
 		`PayloadUUID`,
+		// Apple DNS settings payload spec keys (iOS rejects the profile as
+		// "missing DNSSettings" if these are wrong).
+		`<key>DNSSettings</key>`,
+		`<key>DNSProtocol</key>`,
+		`<string>HTTPS</string>`,
+		`<key>ServerAddresses</key>`,
+		`<string>192.0.2.1</string>`,
+		`<key>ServerURL</key>`,
+		`<key>PayloadScope</key>`,
+		`<string>System</string>`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("output missing %q", want)
+		}
+	}
+	for _, bad := range []string{"<key>DNSettings</key>", "DNSServerAddresses", "DNSOverHTTPS"} {
+		if strings.Contains(s, bad) {
+			t.Errorf("output contains invalid key %q", bad)
 		}
 	}
 	// Three UUIDs (DNS payload, root payload, top-level), all distinct.
