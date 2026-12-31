@@ -27,8 +27,13 @@ type Params struct {
 	Identifier  string // reverse-DNS identifier base, e.g. "argus.dns.example.com"
 	Description string // optional profile description
 	DoHURL      string // DNS-over-HTTPS endpoint, e.g. https://dns.example.com/dns-query
-	RootPEM     []byte // CA root certificate in PEM form (embedded for trust)
-	RootName    string // display name for the root payload; defaults to "Homelab Root CA"
+	// ServerAddresses are the IPs of the DoH server (e.g. the Traefik ingress).
+	// iOS connects to these directly with the ServerURL hostname for TLS SNI,
+	// so the device does not need to resolve the DoH hostname beforehand.
+	// Optional: omit and iOS resolves the ServerURL hostname itself.
+	ServerAddresses []string
+	RootPEM         []byte // CA root certificate in PEM form (embedded for trust)
+	RootName        string // display name for the root payload; defaults to "Homelab Root CA"
 }
 
 // RenderApple renders a signed-less (unsigned) .mobileconfig plist. Unsigned
@@ -103,19 +108,28 @@ func RenderApple(p Params) ([]byte, error) {
 	b.WriteString(`	<key>PayloadContent</key>` + "\n")
 	b.WriteString(`	<array>` + "\n")
 
-	// Encrypted DNS payload (DNS-over-HTTPS).
+	// Encrypted DNS payload (DNS-over-HTTPS). Key names follow Apple's DNS
+	// settings payload spec (com.apple.dnsSettings.managed): the dict key is
+	// "DNSSettings" (capital S) with DNSProtocol/ServerAddresses/ServerURL —
+	// iOS rejects the profile as "missing DNSSettings" otherwise.
 	b.WriteString(`		<dict>` + "\n")
-	b.WriteString(`			<key>DNSettings</key>` + "\n")
+	b.WriteString(`			<key>DNSSettings</key>` + "\n")
 	b.WriteString(`			<dict>` + "\n")
-	b.WriteString(`				<key>DNSServerAddresses</key>` + "\n")
-	b.WriteString(`				<array>` + "\n")
-	b.WriteString(`					<string>` + xmlEscape(doh) + `</string>` + "\n")
-	b.WriteString(`				</array>` + "\n")
-	b.WriteString(`				<key>DNSOverHTTPS</key>` + "\n")
-	b.WriteString(`				<dict>` + "\n")
-	b.WriteString(`					<key>ServerURL</key>` + "\n")
-	b.WriteString(`					<string>` + xmlEscape(doh) + `</string>` + "\n")
-	b.WriteString(`				</dict>` + "\n")
+	b.WriteString(`				<key>DNSProtocol</key>` + "\n")
+	b.WriteString(`				<string>HTTPS</string>` + "\n")
+	if len(p.ServerAddresses) > 0 {
+		b.WriteString(`				<key>ServerAddresses</key>` + "\n")
+		b.WriteString(`				<array>` + "\n")
+		for _, addr := range p.ServerAddresses {
+			if strings.TrimSpace(addr) == "" {
+				continue
+			}
+			b.WriteString(`					<string>` + xmlEscape(strings.TrimSpace(addr)) + `</string>` + "\n")
+		}
+		b.WriteString(`				</array>` + "\n")
+	}
+	b.WriteString(`				<key>ServerURL</key>` + "\n")
+	b.WriteString(`				<string>` + xmlEscape(doh) + `</string>` + "\n")
 	b.WriteString(`			</dict>` + "\n")
 	b.WriteString(`			<key>PayloadDisplayName</key>` + "\n")
 	b.WriteString(`			<string>Encrypted DNS</string>` + "\n")
@@ -127,6 +141,8 @@ func RenderApple(p Params) ([]byte, error) {
 	b.WriteString(`			<string>` + uuidDNS + `</string>` + "\n")
 	b.WriteString(`			<key>PayloadVersion</key>` + "\n")
 	b.WriteString(`			<integer>1</integer>` + "\n")
+	b.WriteString(`			<key>ProhibitDisablement</key>` + "\n")
+	b.WriteString(`			<false/>` + "\n")
 	b.WriteString(`		</dict>` + "\n")
 
 	// Root CA payload so the device trusts the DoH server certificate.
@@ -156,6 +172,8 @@ func RenderApple(p Params) ([]byte, error) {
 	b.WriteString(`	<string>` + xmlEscape(ident) + `</string>` + "\n")
 	b.WriteString(`	<key>PayloadRemovalDisallowed</key>` + "\n")
 	b.WriteString(`	<false/>` + "\n")
+	b.WriteString(`	<key>PayloadScope</key>` + "\n")
+	b.WriteString(`	<string>System</string>` + "\n")
 	b.WriteString(`	<key>PayloadType</key>` + "\n")
 	b.WriteString(`	<string>Configuration</string>` + "\n")
 	b.WriteString(`	<key>PayloadUUID</key>` + "\n")

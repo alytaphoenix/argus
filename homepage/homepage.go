@@ -181,9 +181,10 @@ type Server struct {
 	domain   string
 
 	// DNS setup page (/dns) and Apple profile (/dns/apple.mobileconfig).
-	dnsHost string                                    // DNS server host, from [technitium] url
-	dohURL  string                                    // DNS-over-HTTPS endpoint, from [technitium] doh_url
-	rootPEM func(ctx context.Context) ([]byte, error) // step-ca root for the profile
+	dnsHost   string                                    // DNS server host, from [technitium] url
+	dohURL    string                                    // DNS-over-HTTPS endpoint, from [technitium] doh_url
+	ingressIP string                                    // Traefik ingress IP, from [traefik] ingress_ip — DoH server address for the Apple profile
+	rootPEM   func(ctx context.Context) ([]byte, error) // step-ca root for the profile
 
 	mu        sync.Mutex
 	cached    string
@@ -198,12 +199,14 @@ func NewServer(database *db.DB, cfg *config.Config) *Server {
 	domain := ""
 	dnsHost := ""
 	dohURL := ""
+	ingressIP := ""
 	var rootPEM func(ctx context.Context) ([]byte, error)
 	if cfg != nil {
 		if cfg.Homepage.Title != "" {
 			title = cfg.Homepage.Title
 		}
 		domain = strings.TrimSpace(cfg.Globals.Domain)
+		ingressIP = strings.TrimSpace(cfg.Traefik.IngressIP)
 		if raw := strings.TrimSpace(cfg.Technitium.URL); raw != "" {
 			if u, err := url.Parse(raw); err == nil {
 				dnsHost = u.Hostname()
@@ -220,6 +223,7 @@ func NewServer(database *db.DB, cfg *config.Config) *Server {
 		domain:    domain,
 		dnsHost:   dnsHost,
 		dohURL:    dohURL,
+		ingressIP: ingressIP,
 		rootPEM:   rootPEM,
 		cacheTTL:  CacheTTL,
 		probeFunc: ProbeAll,

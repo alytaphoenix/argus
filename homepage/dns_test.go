@@ -50,6 +50,7 @@ func dnsTestServer(t *testing.T) *Server {
 	cfg := &config.Config{}
 	cfg.Homepage.Title = "Homelab"
 	cfg.Globals.Domain = "example.com"
+	cfg.Traefik.IngressIP = "192.0.2.1"
 	cfg.Technitium.URL = "http://192.168.0.53:5380"
 	cfg.Technitium.DoHURL = "https://dns.example.com/dns-query"
 	srv := NewServer(nil, cfg)
@@ -138,8 +139,8 @@ func TestAppleProfile(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); ct != "application/x-apple-aspen-config" {
 		t.Errorf("content-type = %q", ct)
 	}
-	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, ".mobileconfig") {
-		t.Errorf("content-disposition = %q", cd)
+	if cd := rec.Header().Get("Content-Disposition"); cd != "" {
+		t.Errorf("content-disposition = %q, want empty (attachment breaks iOS profile install)", cd)
 	}
 	body := rec.Body.String()
 	if err := xml.Unmarshal([]byte(body), &struct{}{}); err != nil {
@@ -152,9 +153,21 @@ func TestAppleProfile(t *testing.T) {
 		"argus.dns.example.com",
 		"Homelab DNS",
 		"Homelab Root CA",
+		"<key>DNSSettings</key>",
+		"<key>DNSProtocol</key>",
+		"<key>ServerAddresses</key>",
+		"<string>192.0.2.1</string>",
+		"<key>ServerURL</key>",
+		"<key>PayloadScope</key>",
+		"<string>System</string>",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("profile missing %q", want)
+		}
+	}
+	for _, bad := range []string{"<key>DNSettings</key>", "DNSServerAddresses", "DNSOverHTTPS"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("profile contains invalid key %q", bad)
 		}
 	}
 }
