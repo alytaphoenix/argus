@@ -33,14 +33,14 @@ type Input struct {
 	Domain      string    `json:"domain"`
 	ProxmoxHost string    `json:"proxmox_host"`
 
-	Nodes       []NodeInfo         `json:"nodes"`
-	Services    []db.Service       `json:"services"`
-	Subnets     []db.Subnet        `json:"subnets"`
-	Assignments []db.IPAssignment  `json:"assignments"`
-	Provisioned []db.ProvisionedVM `json:"provisioned"`
-	Certificates []db.Certificate   `json:"certificates"`
+	Nodes        []NodeInfo          `json:"nodes"`
+	Services     []db.Service        `json:"services"`
+	Subnets      []db.Subnet         `json:"subnets"`
+	Assignments  []db.IPAssignment   `json:"assignments"`
+	Provisioned  []db.ProvisionedVM  `json:"provisioned"`
+	Certificates []db.Certificate    `json:"certificates"`
 	DNSRecords   []db.DNSCacheRecord `json:"dns_records"`
-	Conflicts   []ipam.Conflict    `json:"conflicts"`
+	Conflicts    []ipam.Conflict     `json:"conflicts"`
 }
 
 // Render produces the markdown inventory document.

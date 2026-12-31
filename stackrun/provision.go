@@ -13,8 +13,8 @@ import (
 
 	"github.com/alytaphoenix/argus/api"
 	"github.com/alytaphoenix/argus/bootstrap"
-	"github.com/alytaphoenix/argus/db"
 	"github.com/alytaphoenix/argus/config"
+	"github.com/alytaphoenix/argus/db"
 	"github.com/alytaphoenix/argus/sshkey"
 	"github.com/alytaphoenix/argus/stack"
 )
