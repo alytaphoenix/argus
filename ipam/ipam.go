@@ -20,6 +20,12 @@ type ObservedHost struct {
 	Source   string // e.g. "service:Sonarr", "service-host", "provisioned-vm:101"
 }
 
+// IsServiceObservation reports whether the observation names a service
+// running on an IP rather than the host machine itself.
+func IsServiceObservation(source string) bool {
+	return strings.HasPrefix(source, "service:") || source == "service-host"
+}
+
 // ObservedFromDB builds the observed-IP inventory from everything argus
 // tracks in its local database: the service registry, registered service
 // hosts, and provisioned VMs. Hostnames (non-IP hosts) are included; Detect
@@ -194,7 +200,13 @@ func Detect(subnets []db.Subnet, assignments []db.IPAssignment, observed []Obser
 			continue // hostnames in the inventory are not IP conflicts
 		}
 		if a, ok := assigned[ip]; ok {
-			if a.Hostname != "" && o.Hostname != "" && !strings.EqualFold(a.Hostname, o.Hostname) {
+			// Service observations name the service, not the host machine:
+			// several services legitimately share their host's assigned IP
+			// (the whole servarr stack on one VM, platform services on the
+			// Proxmox host). Comparing names here only produced false
+			// positives, so only host-identity observations (provisioned
+			// VMs, guest discoveries) are checked for mismatches.
+			if !IsServiceObservation(o.Source) && a.Hostname != "" && o.Hostname != "" && !strings.EqualFold(a.Hostname, o.Hostname) {
 				out = append(out, Conflict{Kind: ConflictObservedMismatch, IP: ip,
 					Detail: fmt.Sprintf("assigned to %q but observed as %q (%s)", a.Hostname, o.Hostname, o.Source)})
 			}

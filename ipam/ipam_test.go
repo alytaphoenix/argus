@@ -80,16 +80,21 @@ func TestDetectObservedMismatch(t *testing.T) {
 	subnets := []db.Subnet{{ID: 1, CIDR: "192.168.0.0/24"}}
 	assignments := []db.IPAssignment{{IP: "192.168.0.10", Hostname: "sonarr"}}
 	observed := []ObservedHost{
+		// Host-identity observation under a different name: real mismatch.
+		{IP: "192.168.0.10", Hostname: "radarr", Source: "provisioned-vm:101"},
+		// Service observations name the service, not the host machine:
+		// several services legitimately share their host's assigned IP,
+		// so these must NOT be reported as mismatches.
 		{IP: "192.168.0.10", Hostname: "radarr", Source: "service:Radarr"},
-		{IP: "192.168.0.10", Hostname: "sonarr", Source: "service:Sonarr"},       // matches, no conflict
+		{IP: "192.168.0.10", Hostname: "sonarr", Source: "service:Sonarr"},
 		{IP: "phoenix-servarr.phoenix.arpa", Hostname: "x", Source: "service:X"}, // hostname, skipped
 	}
 	conflicts := Detect(subnets, assignments, observed)
 	if len(conflicts) != 1 || conflicts[0].Kind != ConflictObservedMismatch {
 		t.Fatalf("expected 1 observed-mismatch, got %+v", conflicts)
 	}
-	if !strings.Contains(conflicts[0].Detail, "radarr") {
-		t.Errorf("detail should name the observed hostname: %q", conflicts[0].Detail)
+	if !strings.Contains(conflicts[0].Detail, "radarr") || !strings.Contains(conflicts[0].Detail, "provisioned-vm") {
+		t.Errorf("detail should name the observed hostname and source: %q", conflicts[0].Detail)
 	}
 }
 

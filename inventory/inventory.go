@@ -38,6 +38,8 @@ type Input struct {
 	Subnets     []db.Subnet        `json:"subnets"`
 	Assignments []db.IPAssignment  `json:"assignments"`
 	Provisioned []db.ProvisionedVM `json:"provisioned"`
+	Certificates []db.Certificate   `json:"certificates"`
+	DNSRecords   []db.DNSCacheRecord `json:"dns_records"`
 	Conflicts   []ipam.Conflict    `json:"conflicts"`
 }
 
@@ -61,9 +63,48 @@ func Render(in Input) string {
 	renderAssignments(&b, in.Assignments, in.Subnets)
 	renderServices(&b, in.Services)
 	renderProvisioned(&b, in.Provisioned)
+	renderCertificates(&b, in.Certificates)
+	renderDNSRecords(&b, in.DNSRecords)
 	renderConflicts(&b, in.Conflicts)
 
 	return b.String()
+}
+
+// renderCertificates lists tracked TLS certificates, soonest expiry first,
+// flagging certs that are expired or expire within 14 days.
+func renderCertificates(b *strings.Builder, certs []db.Certificate) {
+	if len(certs) == 0 {
+		return
+	}
+	b.WriteString("## Certificates (tracked)\n\n")
+	b.WriteString("| Host | Common name | Issuer | Expires | Days |\n")
+	b.WriteString("| --- | --- | --- | --- | --- |\n")
+	for _, c := range certs {
+		days := c.DaysUntilExpiry()
+		flag := ""
+		if days < 0 {
+			flag = " **EXPIRED**"
+		} else if days <= 14 {
+			flag = " ⚠"
+		}
+		b.WriteString(fmt.Sprintf("| `%s` | %s | %s | %s | %d%s |\n",
+			c.Host, c.CommonName, c.Issuer, c.NotAfter.Format("2006-01-02"), days, flag))
+	}
+	b.WriteString("\n")
+}
+
+// renderDNSRecords lists the cached Technitium records per zone.
+func renderDNSRecords(b *strings.Builder, records []db.DNSCacheRecord) {
+	if len(records) == 0 {
+		return
+	}
+	b.WriteString("## DNS Records (cached)\n\n")
+	b.WriteString("| Zone | Name | Type | Value |\n")
+	b.WriteString("| --- | --- | --- | --- |\n")
+	for _, r := range records {
+		b.WriteString(fmt.Sprintf("| `%s` | %s | %s | `%s` |\n", r.Zone, r.Name, r.Type, r.Value))
+	}
+	b.WriteString("\n")
 }
 
 func renderNodes(b *strings.Builder, nodes []NodeInfo) {

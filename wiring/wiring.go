@@ -4,6 +4,9 @@ package wiring
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/url"
@@ -11,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/alytaphoenix/argus/api"
 	"github.com/alytaphoenix/argus/config"
@@ -439,10 +443,7 @@ func Apply(ctx context.Context, salt *api.SaltClient, services []db.Service, o O
 	// hand-written route files alike) so step-ca can resolve them for ACME
 	// HTTP-01 challenges. Without this, certificates for services added
 	// after the step-ca container was created are never issued.
-	if out, err := salt.RunCmd(ctx, o.MasterMinion,
-		"grep -hoE 'Host\\(`[^`]+`\\)' "+o.TraefikDir+"/*.yml 2>/dev/null | sort -u"); err == nil {
-		o.CAHosts = parseHostRules(out)
-	}
+	o.CAHosts = discoverRouteFQDNs(ctx, salt, o)
 
 	// Ensure Traefik's ACME client trusts the private CA: the bundle must
 	// contain the step-ca root, and the traefik formula needs the pillar key
@@ -512,6 +513,141 @@ func ensureCABundle(ctx context.Context, salt *api.SaltClient, o Options) string
 		return bundle
 	}
 	return ""
+}
+
+// discoverRouteFQDNs greps Host(`...`) rules from the master's dynamic
+// Traefik route files (argus-managed and hand-written alike).
+func discoverRouteFQDNs(ctx context.Context, salt *api.SaltClient, o Options) []string {
+	out, err := salt.RunCmd(ctx, o.MasterMinion,
+		"grep -hoE 'Host\\(`[^`]+`\\)' "+o.TraefikDir+"/*.yml 2>/dev/null | sort -u")
+	if err != nil {
+		return nil
+	}
+	return parseHostRules(out)
+}
+
+// ServedFQDNs returns every FQDN Traefik currently serves a certificate
+// for: cert-enabled registry services, platform names from config (SSO
+// portal, DoH endpoint), and names discovered from the master's route
+// files. Used by SyncStatus to know what to probe.
+func ServedFQDNs(ctx context.Context, salt *api.SaltClient, services []db.Service, o Options) []string {
+	o = o.withDefaults()
+	if salt != nil && o.Enabled() {
+		o.CAHosts = discoverRouteFQDNs(ctx, salt, o)
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, h := range caExtraHosts(services, o) {
+		fqdn, _, _ := strings.Cut(h, "=")
+		if fqdn != "" && !seen[fqdn] {
+			seen[fqdn] = true
+			out = append(out, fqdn)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// SyncStatus records the live state that wiring manages into the local
+// database: the TLS certificate served for every served FQDN (a served name
+// with no tracked certificate is a missing cert, e.g. a failed ACME
+// issuance) and the Technitium DNS record cache. Probing happens from the
+// caller's machine, so no private key material ever leaves the master.
+// Best-effort per item: individual failures are joined into the returned
+// error but do not stop the sync.
+func SyncStatus(ctx context.Context, salt *api.SaltClient, dns *api.TechnitiumClient, database *db.DB, services []db.Service, o Options) error {
+	if database == nil {
+		return fmt.Errorf("no database")
+	}
+	var errs []string
+
+	for _, fqdn := range ServedFQDNs(ctx, salt, services, o) {
+		cert, err := probeCertificate(fqdn)
+		if err != nil {
+			errs = append(errs, fqdn+": "+err.Error())
+			continue
+		}
+		if err := database.UpsertCertificate(cert); err != nil {
+			errs = append(errs, fqdn+": db: "+err.Error())
+		}
+	}
+
+	if dns != nil {
+		zones, err := dns.Zones(ctx)
+		if err != nil {
+			errs = append(errs, "dns zones: "+err.Error())
+		} else {
+			for _, z := range zones {
+				records, err := dns.Records(ctx, z.Name, "")
+				if err != nil {
+					errs = append(errs, "dns "+z.Name+": "+err.Error())
+					continue
+				}
+				cached := make([]db.DNSCacheRecord, 0, len(records))
+				for _, r := range records {
+					cached = append(cached, db.DNSCacheRecord{
+						Zone: z.Name, Name: r.Name, Type: r.Type, TTL: r.TTL,
+						Value: dnsRecordValue(r),
+					})
+				}
+				if err := database.SyncDNSRecords(z.Name, cached); err != nil {
+					errs = append(errs, "dns cache "+z.Name+": "+err.Error())
+				}
+			}
+		}
+	}
+
+	if len(errs) > 0 {
+		return fmt.Errorf("sync status: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// dnsRecordValue flattens a record's rdata to a single display value.
+func dnsRecordValue(r api.DNSRecord) string {
+	for _, v := range []string{r.RData.IPAddress, r.RData.CName, r.RData.Text, r.RData.Exchange} {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// probeCertificate fetches the leaf certificate served on fqdn:443. TLS
+// verification is intentionally skipped: the point is to record what is
+// actually served (including untrusted default certs), not to validate it.
+func probeCertificate(fqdn string) (db.Certificate, error) {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	conn, err := tls.DialWithDialer(dialer, "tcp", fqdn+":443", &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         fqdn,
+	})
+	if err != nil {
+		return db.Certificate{}, err
+	}
+	defer conn.Close()
+	state := conn.ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		return db.Certificate{}, fmt.Errorf("no peer certificate")
+	}
+	leaf := state.PeerCertificates[0]
+	sum := sha256.Sum256(leaf.Raw)
+	issuer := leaf.Issuer.CommonName
+	if issuer == "" {
+		issuer = leaf.Issuer.String()
+	}
+	return db.Certificate{
+		Host:        fqdn,
+		Port:        443,
+		CommonName:  leaf.Subject.CommonName,
+		SANNames:    strings.Join(leaf.DNSNames, " "),
+		Issuer:      issuer,
+		Serial:      leaf.SerialNumber.String(),
+		NotBefore:   leaf.NotBefore,
+		NotAfter:    leaf.NotAfter,
+		Fingerprint: hex.EncodeToString(sum[:]),
+		LastSeenAt:  time.Now(),
+	}, nil
 }
 
 // hostRuleRE matches Traefik Host(`fqdn`) rules in dynamic route files.
