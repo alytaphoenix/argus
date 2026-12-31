@@ -113,7 +113,7 @@ func catalog() []Formula {
 				"init.sls":     technitiumSLS,
 				"compose.yaml": technitiumCompose,
 			},
-			Docs: "Runs technitium/dns-server with DNS on :53 and the admin UI on :5380. Configure zones before switching clients to it.",
+			Docs: "Runs technitium/dns-server with DNS on :53, the admin UI on :5380 and the DoH-HTTP backend on :8053 (put it behind a TLS-terminating reverse proxy such as Traefik — see docs/homepage.md). Configure zones before switching clients to it.",
 		},
 		{
 			ID:          "uptime-kuma",
@@ -372,6 +372,7 @@ const technitiumCompose = `services:
       - "53:53/tcp"
       - "53:53/udp"
       - "5380:5380/tcp"
+      - "8053:8053/tcp"
     volumes:
       - technitium-config:/etc/dns
 volumes:
@@ -598,6 +599,22 @@ argus-authelia-config:
     - makedirs: True
     - replace: False
 
+# The redis server runs as the image's redis user; a root-owned bind-mounted
+# /data makes RDB snapshots fail (MISCONF stop-writes-on-bgsave-error) and
+# Authelia's session backend then refuses to start. Resolve the ids from the
+# image itself so a redis:alpine tag bump cannot silently break this again.
+argus-authelia-redis-perms:
+  cmd.run:
+    - name: |
+        set -e
+        mkdir -p /etc/authelia/redis
+        ids=$(docker run --rm --entrypoint id redis:alpine redis 2>/dev/null || true)
+        uid=$(echo "$ids" | sed -n 's/.*uid=\([0-9][0-9]*\).*/\1/p')
+        gid=$(echo "$ids" | sed -n 's/.*gid=\([0-9][0-9]*\).*/\1/p')
+        chown -R "${uid:-999}:${gid:-1000}" /etc/authelia/redis
+    - require:
+      - file: /etc/authelia
+
 argus-authelia-compose:
   file.managed:
     - name: /opt/argus/authelia/compose.yaml
@@ -611,6 +628,7 @@ argus-authelia-up:
       - file: argus-authelia-compose
       - cmd: argus-authelia-secrets
       - cmd: argus-authelia-admin
+      - cmd: argus-authelia-redis-perms
 `
 
 const autheliaCompose = `services:

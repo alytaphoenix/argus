@@ -147,6 +147,7 @@ keyboard. Destructive actions are marked "(confirms)": they require an explicit
 | --- | --- |
 | `←/→ or h/l` | switch services tab |
 | `a` | add service / DNS record |
+| `n` | new service wizard (catalog or generic, VM or minion) |
 | `d` | delete service / record (confirms) |
 | `t` | toggle public Cloudflare Tunnel exposure (confirms) |
 | `s` | toggle SSO login requirement (confirms) |
@@ -244,4 +245,14 @@ keyboard. Destructive actions are marked "(confirms)": they require an explicit
 | `e` | edit policy |
 | `d` | delete policy (confirms) |
 | `r` | run policy now (confirms) |
+
+## New Service
+
+| Keys | Action |
+| --- | --- |
+| `type / ↑/↓` | filter and navigate the app catalog |
+| `enter` | select / next field / save & apply (review) |
+| `s` | save the stack file only (review) |
+| `e` | edit the stack file in $EDITOR (review) |
+| `esc` | back one step / cancel |
 

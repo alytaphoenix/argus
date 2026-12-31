@@ -15,12 +15,19 @@ type DB struct {
 	sql *sql.DB
 }
 
-// Open opens (or creates) the argus database.
+// Open opens (or creates) the argus database at the default per-user path.
 func Open() (*DB, error) {
 	path, err := defaultPath()
 	if err != nil {
 		return nil, err
 	}
+	return OpenPath(path)
+}
+
+// OpenPath opens (or creates) the argus database at an explicit path. It
+// exists so tests and tools can use a temporary database instead of the
+// per-user one Open picks.
+func OpenPath(path string) (*DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}

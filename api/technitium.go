@@ -98,9 +98,15 @@ func (c *TechnitiumClient) Zones(ctx context.Context) ([]DNSZone, error) {
 }
 
 // Records returns all records in a zone (or for a specific domain if domain != "").
+// Technitium v15.6+ requires the domain parameter on /api/zones/records/get;
+// like the web console, an empty domain sends domain=<zone>&listZone=true,
+// which returns every record in the zone.
 func (c *TechnitiumClient) Records(ctx context.Context, zone, domain string) ([]DNSRecord, error) {
 	params := url.Values{"zone": {zone}}
-	if domain != "" {
+	if domain == "" {
+		params.Set("domain", zone)
+		params.Set("listZone", "true")
+	} else {
 		params.Set("domain", domain)
 	}
 	raw, err := c.get(ctx, "/api/zones/records/get", params)

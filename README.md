@@ -5,6 +5,8 @@
 [![Go Report Card](https://goreportcard.com/badge/github.com/alytaphoenix/argus)](https://goreportcard.com/report/github.com/alytaphoenix/argus)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+![argus header](.github/header.gif)
+
 A keyboard-first terminal UI for managing a Proxmox VE homelab, plus a
 Prometheus exporter and an MCP server for AI agents.
 
@@ -48,8 +50,11 @@ the command palette to jump straight to any screen.
 - **Declarative service stacks:** TOML definitions under
   `~/.config/argus/stacks` render a Compose file and Salt state, target a named
   minion, and install to explicit paths. The built-in `servarr` stack covers
-  Prowlarr, Sonarr, Radarr, Lidarr, and Whisparr. See
-  [service stacks](docs/service-stacks.md).
+  Prowlarr, Sonarr, Radarr, Lidarr, and Whisparr. A TUI wizard (`n` on the
+  Services tab) creates services from an app catalog with generated defaults,
+  and stacks can be shared as recipes over static HTTP(S) servers or a local
+  recipe repo dir. See [service stacks](docs/service-stacks.md) and
+  [recipes](docs/recipes.md).
 - **Platform bootstrap and formula registry:** inspects a Proxmox host, installs
   an isolated Salt master/API, and tracks an opinionated set of Salt formulas
   with apply/drift status.
@@ -110,6 +115,8 @@ argus --version
 ## Documentation
 
 - [Documentation index](docs/README.md) — start here.
+- [Shareable recipes](docs/recipes.md) — recipe format, static HTTP(S) servers,
+  the local recipe repo dir, and the `argus recipe` CLI.
 - [Bootstrap and formulas](docs/bootstrap.md) — platform bootstrap, Salt runtime,
   opinionated formula registry.
 - [Configuration](docs/configuration.md) — auth, secrets, env vars, sections.

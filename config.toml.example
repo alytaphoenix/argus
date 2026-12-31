@@ -136,8 +136,11 @@ model   = ""  # leave empty for default (claude-sonnet-4-6)
 # Get your API token: Technitium admin → Settings → API Keys
 # Env vars: TECHNITIUM_URL, TECHNITIUM_TOKEN
 [technitium]
-url   = "http://dns.yourdomain.com:5380"
-token = ""  # API token from Technitium admin panel
+url     = "http://dns.yourdomain.com:5380"
+token   = ""  # API token from Technitium admin panel
+# Optional DNS-over-HTTPS endpoint (e.g. https://dns.yourdomain.com/dns-query).
+# Enables the one-tap Apple encrypted-DNS profile on the homepage /dns page.
+#doh_url = "https://dns.yourdomain.com/dns-query"
 
 # Smallstep step-ca — optional; enables CA health check in Services screen
 # fingerprint: run `step ca fingerprint` on the CA host
@@ -308,3 +311,22 @@ insecure = false
 url     = "http://192.168.1.50:8181"
 api_key = ""  # leave empty — Keychain via Keys screen wins over this value
 insecure = false
+
+# Shareable recipe servers: any static HTTP(S) host serving index.json plus
+# one .toml file per recipe. Browse with `argus recipe list`, install with
+# `argus recipe install NAME`, or pick recipes in the TUI new-service wizard.
+# See docs/recipes.md.
+#
+# Optional local recipe repo directory: the wizard scans it like a server and
+# publishes services you create into it automatically. May be a git checkout.
+#[recipes]
+#dir = "~/argus-recipes"
+
+#[[recipes.servers]]
+#name  = "local"
+#url   = "http://192.168.0.10:8080"
+#token = ""          # optional bearer token for private servers
+#
+#[[recipes.servers]]
+#name = "community"
+#url  = "https://recipes.example.com"

@@ -22,7 +22,12 @@ cmd/mcp-server       MCP stdio server
 api/                 HTTP/Salt/Proxmox/... clients, one file per integration
 bootstrap/           Salt installer, platform planner, formula materialization
 formula/             Opinionated Salt formula registry, dependency resolver, stack conversion
-stack/               TOML service-stack schema, validation, Compose/SLS renderers
+stack/               TOML service-stack schema, validation, Compose/SLS renderers,
+                     app catalog, and the new-service generator
+stackrun/            Shared stack apply orchestration (plan, provision, apply,
+                     record, register) used by both the CLI and the TUI wizard
+recipe/              Shareable stack recipes: index/fetch/sha256-verify/install/
+                     publish against static HTTP(S) recipe servers
 config/              TOML + environment loading, validation, config editor I/O
 db/                  SQLite schema, migrations, and query helpers
 keyring/             OS keychain wrapper (macOS Keychain, Secret Service, Windows)

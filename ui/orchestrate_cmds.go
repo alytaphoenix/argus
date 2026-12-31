@@ -131,6 +131,7 @@ func autoWireServices(ctx context.Context, saltClient *api.SaltClient, database 
 		return
 	}
 	_, _ = wiring.Apply(ctx, saltClient, services, opts)
+	syncStatusAfterWire(saltClient, database, cfg, services)
 }
 
 func (m OrchestrateModel) applyPendingVMCmd(vm db.ProvisionedVM) tea.Cmd {

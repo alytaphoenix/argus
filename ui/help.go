@@ -113,6 +113,7 @@ var screenHelp = map[screenID][]helpEntry{
 	screenServices: {
 		{"←/→ or h/l", "switch services tab"},
 		{"a", "add service / DNS record"},
+		{"n", "new service wizard (catalog or generic, VM or minion)"},
 		{"d", "delete service / record (confirms)"},
 		{"t", "toggle public Cloudflare Tunnel exposure (confirms)"},
 		{"s", "toggle SSO login requirement (confirms)"},
@@ -123,6 +124,13 @@ var screenHelp = map[screenID][]helpEntry{
 		{"p / D", "provision / discover host"},
 		{"r", "run health checks"},
 		{"IPAM tab: a / s / d / r", "add assignment / add subnet / delete (confirms) / rescan conflicts"},
+	},
+	screenServiceNew: {
+		{"type / ↑/↓", "filter and navigate the app catalog"},
+		{"enter", "select / next field / save & apply (review)"},
+		{"s", "save the stack file only (review)"},
+		{"e", "edit the stack file in $EDITOR (review)"},
+		{"esc", "back one step / cancel"},
 	},
 	screenResize: {
 		{"r / e / d", "apply recommended / custom / disk resize (confirms)"},
@@ -223,6 +231,7 @@ var screenNames = []string{
 	"Runbooks",           // screenRunbooks
 	"Alert Routes",       // screenAlertRoutes
 	"Lifecycle",          // screenLifecycle
+	"New Service",        // screenServiceNew
 }
 
 // globalHelp lists the app-level bindings shown in the H overlay and in

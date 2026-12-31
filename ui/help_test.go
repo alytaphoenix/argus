@@ -68,7 +68,7 @@ func TestScreenNamesCoverAllScreens(t *testing.T) {
 			t.Errorf("screenID %d has help entries but no name in screenNames", id)
 		}
 	}
-	if len(screenNames) != 23 {
-		t.Errorf("screenNames has %d entries, want 23 (one per screenID)", len(screenNames))
+	if len(screenNames) != 24 {
+		t.Errorf("screenNames has %d entries, want 24 (one per screenID)", len(screenNames))
 	}
 }

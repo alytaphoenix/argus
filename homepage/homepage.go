@@ -5,15 +5,18 @@
 package homepage
 
 import (
+	"context"
 	"fmt"
 	"html/template"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/alytaphoenix/argus/api"
 	"github.com/alytaphoenix/argus/config"
 	"github.com/alytaphoenix/argus/db"
 	"github.com/alytaphoenix/argus/wiring"
@@ -177,6 +180,12 @@ type Server struct {
 	title    string
 	domain   string
 
+	// DNS setup page (/dns) and Apple profile (/dns/apple.mobileconfig).
+	dnsHost   string                                    // DNS server host, from [technitium] url
+	dohURL    string                                    // DNS-over-HTTPS endpoint, from [technitium] doh_url
+	ingressIP string                                    // Traefik ingress IP, from [traefik] ingress_ip — DoH server address for the Apple profile
+	rootPEM   func(ctx context.Context) ([]byte, error) // step-ca root for the profile
+
 	mu        sync.Mutex
 	cached    string
 	cachedAt  time.Time
@@ -188,16 +197,34 @@ type Server struct {
 func NewServer(database *db.DB, cfg *config.Config) *Server {
 	title := "Homelab"
 	domain := ""
+	dnsHost := ""
+	dohURL := ""
+	ingressIP := ""
+	var rootPEM func(ctx context.Context) ([]byte, error)
 	if cfg != nil {
 		if cfg.Homepage.Title != "" {
 			title = cfg.Homepage.Title
 		}
 		domain = strings.TrimSpace(cfg.Globals.Domain)
+		ingressIP = strings.TrimSpace(cfg.Traefik.IngressIP)
+		if raw := strings.TrimSpace(cfg.Technitium.URL); raw != "" {
+			if u, err := url.Parse(raw); err == nil {
+				dnsHost = u.Hostname()
+			}
+		}
+		dohURL = strings.TrimSpace(cfg.Technitium.DoHURL)
+		if ca := api.NewStepCAClient(cfg.StepCA); ca != nil {
+			rootPEM = ca.RootPEM
+		}
 	}
 	return &Server{
 		database:  database,
 		title:     title,
 		domain:    domain,
+		dnsHost:   dnsHost,
+		dohURL:    dohURL,
+		ingressIP: ingressIP,
+		rootPEM:   rootPEM,
 		cacheTTL:  CacheTTL,
 		probeFunc: ProbeAll,
 	}
@@ -238,19 +265,26 @@ func (s *Server) render(now time.Time) (string, error) {
 	return html, nil
 }
 
-// ServeHTTP implements http.Handler: "/" serves the index page.
+// ServeHTTP implements http.Handler: "/" serves the index page, "/dns" the
+// device DNS-setup page, and "/dns/apple.mobileconfig" the generated Apple
+// encrypted-DNS profile.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
+	switch r.URL.Path {
+	case "/":
+		html, err := s.render(time.Now())
+		if err != nil {
+			http.Error(w, "index error: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(html))
+	case "/dns":
+		s.serveDNSPage(w, r)
+	case "/dns/apple.mobileconfig":
+		s.serveAppleProfile(w, r)
+	default:
 		http.NotFound(w, r)
-		return
 	}
-	html, err := s.render(time.Now())
-	if err != nil {
-		http.Error(w, "index error: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(html))
 }
 
 var pageTemplate = template.Must(template.New("index").Parse(`<!DOCTYPE html>
@@ -290,7 +324,7 @@ var pageTemplate = template.Must(template.New("index").Parse(`<!DOCTYPE html>
 <body>
 <header>
   <h1>{{.Title}}</h1>
-  <div class="meta">{{.UpCount}}/{{.TotalCount}} services up{{if .Domain}} · {{.Domain}}{{end}} · updated {{.GeneratedAt}} · refreshes every 30s</div>
+  <div class="meta">{{.UpCount}}/{{.TotalCount}} services up{{if .Domain}} · {{.Domain}}{{end}} · <a href="/dns" style="color:#89b4fa">DNS setup</a> · updated {{.GeneratedAt}} · refreshes every 30s</div>
 </header>
 <main class="grid">
 {{range .Cards}}

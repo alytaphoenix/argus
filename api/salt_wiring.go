@@ -1,5 +1,11 @@
 package api
 
+// WiringFileMarker prefixes the first line of every dynamic Traefik config
+// file the wiring state generates. traefik-cleanup only removes files
+// carrying this marker, so hand-written routes (auth.yml, homepage.yml,
+// dns.yml, ...) are never deleted by a wiring apply.
+const WiringFileMarker = "# argus-managed"
+
 // WiringStateTemplate is the Salt/Jinja state pushed to the master by argus.
 // Deploy target: /srv/salt/services/wiring.sls.
 //
@@ -61,6 +67,7 @@ sso-middleware:
     - name: {{ traefik_dir }}/sso-auth.yml
     - makedirs: True
     - contents: |
+        # argus-managed: SSO forward-auth middleware — do not edit
         http:
           middlewares:
             sso-auth:
@@ -111,6 +118,7 @@ sso-middleware:
     - require:
       - file: traefik-dirs
     - contents: |
+        # argus-managed: service route — regenerated from the registry; do not edit
         http:
           routers:
             {{ name }}:
@@ -138,15 +146,21 @@ sso-middleware:
 {% endfor %}
 
 # Remove dynamic files for services that were deleted from the registry.
+# Only files carrying the argus-managed marker are removed, so hand-written
+# routes are never touched. The SSO middleware file is kept while SSO is
+# configured (it is not a service slug).
 traefik-cleanup:
   cmd.run:
     - name: |
         set -e
-        keep="{{ pillar.get('services', {}).keys() | join(' ') }}"
+        keep="{{ pillar.get('services', {}).keys() | join(' ') }}{% if sso_verify %} sso-auth{% endif %}"
         for f in {{ traefik_dir }}/*.yml; do
           [ -e "$f" ] || continue
           b=$(basename "$f" .yml)
-          case " $keep " in *" $b "*) ;; *) rm -f "$f" ;; esac
+          case " $keep " in *" $b "*) continue ;; esac
+          if grep -q '^# argus-managed' "$f"; then
+            rm -f "$f"
+          fi
         done
     - require:
       - file: traefik-dirs

@@ -35,7 +35,8 @@ touches the host.
 SSH flags:   --ssh-host HOST --ssh-user USER --ssh-key PATH --ssh-password PW
 Salt flags:  --salt-master-id ID --salt-api-url URL --salt-api-user USER
              --salt-password PW
-Common:      --formulas IDS (comma-separated, default: baseline) --dry-run
+Common:      --formulas IDS (comma-separated; plan/apply default: baseline,
+             status defaults to all formulas) --dry-run
              --json --yes
 `
 
@@ -214,6 +215,14 @@ func runBootstrap(args []string) {
 
 	switch cmd {
 	case "plan", "status":
+		if cmd == "status" && len(selected) == 0 {
+			// Status is a read-only overview: show every formula with its
+			// install state, not just the baseline subset, so drift and
+			// untracked deployments are visible.
+			for _, f := range registry.List() {
+				selected = append(selected, f.ID)
+			}
+		}
 		plan, err := mgr.Plan(ctx, selected)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "bootstrap plan: %v\n", err)
@@ -280,13 +289,25 @@ func runBootstrap(args []string) {
 				}
 			}
 			for _, row := range applied {
+				target := row.Target
+				if target == "" {
+					target = masterID
+				}
+				// Record the apply event for history/drift screens. JIDs are
+				// parsed from the run log ("apply <state> on <target> jid=<id>").
+				jid := ""
+				for _, line := range run.Log {
+					if strings.HasPrefix(line, "apply "+row.State+" on "+target+" jid=") {
+						jid = strings.TrimPrefix(line, "apply "+row.State+" on "+target+" jid=")
+						break
+					}
+				}
+				_, _ = database.RecordSaltApply(db.SaltApplyEvent{
+					Minion: target, States: row.State, JID: jid, Success: true, TriggeredAt: time.Now(),
+				})
 				for _, f := range registry.List() {
 					if f.StateName() != row.State {
 						continue
-					}
-					target := row.Target
-					if target == "" {
-						target = masterID
 					}
 					_ = database.SaveFormulaInstallation(db.FormulaInstallation{
 						FormulaID: f.ID, Target: target, State: row.State, Version: f.Version,

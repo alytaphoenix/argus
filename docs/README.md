@@ -6,6 +6,7 @@ Start with the [project README](../README.md) if you are new to argus.
 | --- | --- |
 | [Bootstrap and formulas](bootstrap.md) | Platform bootstrap, Salt runtime, opinionated formula registry, TUI/CLI. |
 | [Service stacks](service-stacks.md) | Declarative TOML stacks, install paths, target minions, built-in servarr. |
+| [Shareable recipes](recipes.md) | Stack recipes with metadata, static HTTP(S) servers, `argus recipe` CLI, wizard integration. |
 | [Service DNS and TLS](service-wiring.md) | Automatic Technitium records, Traefik routes, and step-ca ACME certificates. |
 | [IPAM](ipam.md) | Subnets, IP assignments, and conflict detection across the inventory. |
 | [Inventory docs](inventory.md) | `argus inventory` — auto-generated markdown/JSON doc from live Proxmox + local DB. |
