@@ -5,6 +5,8 @@
 [![Go Report Card](https://goreportcard.com/badge/github.com/alytaphoenix/argus)](https://goreportcard.com/report/github.com/alytaphoenix/argus)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+![argus header](.github/header.gif)
+
 A keyboard-first terminal UI for managing a Proxmox VE homelab, plus a
 Prometheus exporter and an MCP server for AI agents.
 
@@ -17,24 +19,42 @@ integrations except Proxmox are optional.
 > Proxmox Server Solutions GmbH.
 
 ```text
-▸ Proxmox │  Orch │  Profiles │  Metrics │  Services │  PXE │  Security │  Maintenance
-  Plex │  Runbooks │  Alerts │  Lifecycle │  Settings │  Keys        tab/shift+tab  H help
-──────────────────────────────────────────────────────────────────────────────────────
-⚡ argus  proxmox homelab
+▸ Proxmox │ Salt │ Orch │ Platform │ Nomad │ Profiles │ Metrics │ Services │ PXE │ Security │
+ Maintenance │ Plex │ Runbooks │ Alerts │ Lifecycle │ Settings │ Keys   tab/shift+tab · ctrl+p jump · H help
+────────────────────────────────────────────────────────────────────────────────────────────────────
+⚡ argus › proxmox homelab
 
-  NODE       STATUS    CPU                  MEMORY                    UPTIME
-  proxmox    ● online  ░░░░░░░░░░░░   0.2%  ███████░░░░░ 20.4GiB/31.1GiB  80d 17h
+  NODE                STATUS    CPU                  MEMORY                    CPU 24H        UPTIME
+  ────────────────────────────────────────────────────────────────────────────────────────────────
+  proxmox             ● online  ░░░░░░░░░░░░   0.2%  ███████░░░░░ 20.4GiB/31.1GiB  ▁▂▃▅▂▇   80d 17h
 
   ↑/k up  ↓/j down  enter open  p profiles  ? keys  R refresh  q quit
 ```
 
+All 17 sections stay visible at all times — unconfigured integrations render
+dimmed instead of disappearing, so tab positions never shift. `ctrl+p` opens
+the command palette to jump straight to any screen.
+
 ## Features
 
-- **Proxmox:** node/guest inventory, start/stop/reboot, snapshots, cloning,
-  cloud-init provisioning, right-sizing recommendations, migration, and
-  maintenance.
+- **Proxmox:** node/guest inventory, start/stop/reboot, destroy stopped
+  guests (TUI or `argus vm delete`), snapshots, cloning, cloud-init
+  provisioning, right-sizing recommendations, migration, and maintenance.
+
+- **SSH access by default:** every new VM gets a cloud-init SSH public key —
+  paste one or let argus generate an Ed25519 pair in `~/.ssh`, managed under
+  Keys → "VM cloud-init". Provisioning refuses to clone without a valid key, and
+  existing VMs are never modified.
 - **Salt orchestration:** minion keys, pending VM applies, cluster pillar,
   guided Bootstrap, and service wiring.
+- **Declarative service stacks:** TOML definitions under
+  `~/.config/argus/stacks` render a Compose file and Salt state, target a named
+  minion, and install to explicit paths. The built-in `servarr` stack covers
+  Prowlarr, Sonarr, Radarr, Lidarr, and Whisparr. A TUI wizard (`n` on the
+  Services tab) creates services from an app catalog with generated defaults,
+  and stacks can be shared as recipes over static HTTP(S) servers or a local
+  recipe repo dir. See [service stacks](docs/service-stacks.md) and
+  [recipes](docs/recipes.md).
 - **Platform bootstrap and formula registry:** inspects a Proxmox host, installs
   an isolated Salt master/API, and tracks an opinionated set of Salt formulas
   with apply/drift status.
@@ -44,6 +64,9 @@ integrations except Proxmox are optional.
 - **Services:** health checks, service registry, automatic Technitium DNS
   records and Traefik routes, step-ca ACME certificates, TrueNAS
   pools/datasets, Home Assistant.
+- **TrueNAS:** pools, datasets, alerts, and services on REST (≤25.10) or the
+  JSON-RPC/WebSocket API (26.0+), plus `argus truenas` for dataset, service, and
+  NFS share management from the shell.
 - **Observability:** Prometheus queries, local resource history, Loki log
   browsing, and a built-in metrics exporter.
 - **Security:** CrowdSec decisions, Wazuh agents/alerts, TCP port scanning.
@@ -77,12 +100,14 @@ make test
 ### First run
 
 With no working Proxmox config, `argus` shows a setup screen, tests the
-connection, writes a minimal config, and stores the password in the keychain.
-On success it opens **Orch → Bootstrap** so the rest of the homelab can be
-walked through in the same sitting.
+connection, writes a minimal config, and stores the secret in the keychain.
+Both auth modes are supported — API token (default) or username/password
+(`ctrl+a` switches). On success it opens **Orch → Bootstrap** so the rest of
+the homelab can be walked through in the same sitting.
 
 ```bash
 argus config       # interactive config editor
+argus truenas      # NAS status, datasets, services, NFS shares
 argus --help
 argus --version
 ```
@@ -90,9 +115,15 @@ argus --version
 ## Documentation
 
 - [Documentation index](docs/README.md) — start here.
+- [Shareable recipes](docs/recipes.md) — recipe format, static HTTP(S) servers,
+  the local recipe repo dir, and the `argus recipe` CLI.
 - [Bootstrap and formulas](docs/bootstrap.md) — platform bootstrap, Salt runtime,
   opinionated formula registry.
 - [Configuration](docs/configuration.md) — auth, secrets, env vars, sections.
+- [Keybindings](docs/KEYBINDINGS.md) — every screen's keys, generated from the
+  code (`go generate ./ui`).
+- [TrueNAS](docs/truenas.md) — the two API generations and the `argus truenas`
+  CLI reference.
 - [Deployment](docs/deployment.md) — workstation, Proxmox host, systemd,
   upgrades.
 - [Architecture](docs/architecture.md) — packages, screens, data flow.

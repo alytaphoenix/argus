@@ -21,21 +21,49 @@ import (
 
 	"github.com/alytaphoenix/argus/config"
 	"github.com/alytaphoenix/argus/db"
+	"github.com/alytaphoenix/argus/metrics"
 )
 
 // version is overridden by GoReleaser via -ldflags "-X main.version=...".
 var version = "dev"
 
+const metricsUsage = `argus-metrics-server exposes argus's SQLite database as a Prometheus
+metrics endpoint and serves a generated Prometheus scrape-config snippet.
+
+Usage:
+  argus-metrics-server              serve on the configured listen address
+  argus-metrics-server --listen ADDR  override the listen address (e.g. 127.0.0.1:9099)
+  argus-metrics-server --help       show this help
+  argus-metrics-server --version    print the version
+
+Endpoints:
+  GET /metrics        Prometheus scrape endpoint
+  GET /scrape-config  Generated prometheus.yml snippet
+  GET /healthz        Health check
+
+Config is read from ARGUS_CONFIG or ~/.config/argus/config.toml.`
+
 func main() {
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
+	var listenOverride string
+	args := os.Args[1:]
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
 		case "-h", "--help", "help":
-			fmt.Println("argus-metrics-server " + version)
-			fmt.Println("Reads the argus config (ARGUS_CONFIG) and serves /metrics, /healthz, /scrape-config.")
+			fmt.Println(metricsUsage)
 			return
 		case "-v", "--version", "version":
 			fmt.Println("argus-metrics-server " + version)
 			return
+		case "--listen":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "argus-metrics-server: --listen requires an address")
+				os.Exit(2)
+			}
+			listenOverride = args[i+1]
+			i++
+		default:
+			fmt.Fprintf(os.Stderr, "argus-metrics-server: unknown argument %q\n\n%s\n", args[i], metricsUsage)
+			os.Exit(2)
 		}
 	}
 
@@ -46,12 +74,16 @@ func main() {
 	}
 
 	listen := cfg.Prometheus.Listen
+	if listenOverride != "" {
+		listen = listenOverride
+	}
 	if listen == "" {
 		// Secure default: expose metrics only on loopback. Remote scraping
 		// requires an explicit listen = "0.0.0.0:9099" (and a firewall or
 		// authenticated reverse proxy in front of it).
 		listen = "127.0.0.1:9099"
 	}
+	cfg.Prometheus.Listen = listen // keep /scrape-config consistent with the actual bind
 
 	database, err := db.Open()
 	if err != nil {
@@ -74,7 +106,7 @@ func main() {
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		writeMetrics(w, snap)
+		metrics.Write(w, snap)
 	})
 
 	mux.HandleFunc("/scrape-config", func(w http.ResponseWriter, r *http.Request) {
@@ -97,92 +129,6 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
-}
-
-// writeMetrics renders a MetricsSnapshot in Prometheus text exposition format.
-func writeMetrics(w http.ResponseWriter, s *db.MetricsSnapshot) {
-	ts := s.ComputedAt.UnixMilli()
-	line := func(name, help, typ string, labels map[string]string, value float64) {
-		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, typ)
-		if len(labels) == 0 {
-			fmt.Fprintf(w, "%s %g %d\n", name, value, ts)
-			return
-		}
-		var parts []string
-		for k, v := range labels {
-			parts = append(parts, fmt.Sprintf(`%s=%q`, k, v))
-		}
-		fmt.Fprintf(w, "%s{%s} %g %d\n", name, strings.Join(parts, ","), value, ts)
-	}
-	repeat := func(name, help, typ string, labelKey string, m map[string]int) {
-		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, typ)
-		for k, v := range m {
-			fmt.Fprintf(w, "%s{%s=%q} %d %d\n", name, labelKey, k, v, ts)
-		}
-	}
-
-	// ── Provisioned VMs ──────────────────────────────────────────────────
-	line("argus_provisioned_vms_total",
-		"Total number of VMs tracked by argus", "gauge",
-		nil, float64(s.ProvisionedTotal))
-
-	repeat("argus_provisioned_vms_by_status",
-		"Number of provisioned VMs by last known status", "gauge",
-		"status", s.VMsByStatus)
-
-	// ── Salt ─────────────────────────────────────────────────────────────
-	line("argus_salt_applies_24h_total",
-		"Salt state.apply invocations in the last 24 hours", "gauge",
-		nil, float64(s.SaltApplies24h))
-
-	line("argus_salt_apply_successes_24h_total",
-		"Successful salt state.apply invocations in the last 24 hours", "gauge",
-		nil, float64(s.SaltSuccesses24h))
-
-	failures := s.SaltApplies24h - s.SaltSuccesses24h
-	line("argus_salt_apply_failures_24h_total",
-		"Failed salt state.apply invocations in the last 24 hours", "gauge",
-		nil, float64(failures))
-
-	if s.SaltApplies24h > 0 {
-		rate := float64(s.SaltSuccesses24h) / float64(s.SaltApplies24h)
-		line("argus_salt_apply_success_rate",
-			"Fraction of salt applies that succeeded in the last 24 hours (0–1)", "gauge",
-			nil, rate)
-	}
-
-	repeat("argus_salt_minion_applies_24h_total",
-		"Salt state.apply count per minion in the last 24 hours", "gauge",
-		"minion", s.SaltMinionActivity)
-
-	// ── Nomad ─────────────────────────────────────────────────────────────
-	fmt.Fprintf(w, "# HELP argus_nomad_jobs_by_status Number of Nomad jobs by last known status\n")
-	fmt.Fprintf(w, "# TYPE argus_nomad_jobs_by_status gauge\n")
-	fmt.Fprintf(w, "argus_nomad_jobs_by_status{status=\"running\"} %d %d\n", s.NomadJobsRunning, ts)
-	fmt.Fprintf(w, "argus_nomad_jobs_by_status{status=\"dead\"} %d %d\n", s.NomadJobsDead, ts)
-	fmt.Fprintf(w, "argus_nomad_jobs_by_status{status=\"pending\"} %d %d\n", s.NomadJobsPending, ts)
-
-	line("argus_nomad_job_events_today_total",
-		"Number of Nomad job state-change events recorded today", "gauge",
-		nil, float64(s.NomadEventsToday))
-
-	// ── Profiles ──────────────────────────────────────────────────────────
-	fmt.Fprintf(w, "# HELP argus_cloud_init_profile_vms Number of VMs using each cloud-init profile\n")
-	fmt.Fprintf(w, "# TYPE argus_cloud_init_profile_vms gauge\n")
-	for _, p := range s.TopCIProfiles {
-		fmt.Fprintf(w, "argus_cloud_init_profile_vms{profile=%q} %d %d\n", p.Name, p.Count, ts)
-	}
-
-	fmt.Fprintf(w, "# HELP argus_salt_profile_applies Number of salt applies using each salt profile\n")
-	fmt.Fprintf(w, "# TYPE argus_salt_profile_applies gauge\n")
-	for _, p := range s.TopSaltProfiles {
-		fmt.Fprintf(w, "argus_salt_profile_applies{profile=%q} %d %d\n", p.Name, p.Count, ts)
-	}
-
-	// ── Scrape timestamp ──────────────────────────────────────────────────
-	line("argus_last_scrape_timestamp_seconds",
-		"Unix timestamp of the last metrics scrape", "gauge",
-		nil, float64(s.ComputedAt.Unix()))
 }
 
 // scrapeTarget turns a listen address into a Prometheus target. Wildcard and

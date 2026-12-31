@@ -4,6 +4,8 @@ import (
 	"github.com/alytaphoenix/argus/api"
 	"github.com/alytaphoenix/argus/config"
 	"github.com/alytaphoenix/argus/db"
+	"github.com/alytaphoenix/argus/ipam"
+	"github.com/alytaphoenix/argus/maintenance"
 )
 
 // Proxmox messages
@@ -14,6 +16,12 @@ type nodesLoadedMsg struct{ nodes []api.Node }
 type guestsLoadedMsg struct{ guests []api.Guest }
 type guestStatusMsg struct{ guest api.Guest }
 type actionDoneMsg struct{ err error }
+
+type guestDestroyedMsg struct {
+	vmid int
+	name string
+	err  error
+}
 type errMsg struct{ err error }
 type vmStatusSyncedMsg struct{} // DB write complete; no UI update needed
 
@@ -174,6 +182,24 @@ type serviceAddedMsg struct {
 	err error
 }
 type serviceDeletedMsg struct{ err error }
+type serviceTunnelToggledMsg struct {
+	tunnel bool
+	err    error
+}
+type serviceSSOToggledMsg struct {
+	sso bool
+	err error
+}
+
+// IPAM tab messages (services_ipam.go).
+type ipamLoadedMsg struct {
+	subnets     []db.Subnet
+	assignments []db.IPAssignment
+	conflicts   []ipam.Conflict
+	err         error
+}
+type ipamSavedMsg struct{ err error }
+type ipamDeletedMsg struct{ err error }
 type svcWiringAppliedMsg struct {
 	notice string
 	err    error
@@ -324,10 +350,11 @@ type maintBeginExecMsg struct {
 	taskFlags db.MaintenanceTaskFlags
 	haAware   bool
 }
-type maintRunDoneMsg struct {
-	runID int64
-	err   error
-}
+
+// maintRunDoneMsg aliases the maintenance package's result message so the
+// execution engine lives outside the UI package while existing handlers
+// keep their familiar name.
+type maintRunDoneMsg = maintenance.RunDoneMsg
 
 // schedulerTickMsg drives the app-level scheduler that fires due
 // maintenance schedules regardless of which screen is open.

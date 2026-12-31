@@ -116,15 +116,16 @@ outside traffic.
 
 ## Configuration
 
-`argus bootstrap` uses `[bootstrap]` defaults and can be overridden per run:
+`argus bootstrap` uses `[bootstrap]` defaults and can be overridden per run.
+Salt settings derive from `[salt]` — the `salt_*` fields below are optional
+overrides, leave them unset unless your salt-api lives elsewhere:
 
 ```toml
 [bootstrap]
-ssh_user       = "root"
-ssh_key        = "~/.ssh/argus_bootstrap"
-salt_master_id = "proxmox"
-salt_api_url   = "https://pve.example.com:8000"
-salt_api_user  = "saltapi"
+ssh_user = "root"
+ssh_key  = "~/.ssh/argus_bootstrap"
+# salt_master_id / salt_api_url / salt_api_user: optional overrides,
+# default derived from [salt] (url → https://<host>:8000, user → saltapi)
 ```
 
 The resulting Salt connection is written to `[salt]` and the password is stored

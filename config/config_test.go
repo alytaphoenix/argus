@@ -414,7 +414,10 @@ func TestSaveProxmoxSetup(t *testing.T) {
 	)
 	defer cleanup()
 
-	if err := SaveProxmoxSetup("https://pve.test:8006", "root@pam", true); err != nil {
+	ciSSHKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP2Y1nZ0Zq0m1cVC1kEQ3sQxW7pYbGhKd6TJXK9ZcQ1a argus@pve\n" +
+		"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ0k1nZ0Zq0m1cVC1kEQ3sQxW7pYbGhKd6TJXK9ZcQ1b"
+
+	if err := SaveProxmoxSetup("https://pve.test:8006", "root@pam", true, ciSSHKey); err != nil {
 		t.Fatalf("SaveProxmoxSetup: %v", err)
 	}
 
@@ -434,12 +437,62 @@ func TestSaveProxmoxSetup(t *testing.T) {
 	if cfg.Password != "" {
 		t.Error("password must never be written to the config file")
 	}
+	if cfg.Defaults.CISSHKey != ciSSHKey {
+		t.Errorf("Defaults.CISSHKey = %q, want %q", cfg.Defaults.CISSHKey, ciSSHKey)
+	}
+	// The generated cloud-init keypair must NOT become the host SSH key:
+	// it is not authorized on the Proxmox host, so the platform bootstrap
+	// would fail authenticating with it.
+	if cfg.Globals.SSHKey != "" {
+		t.Errorf("Globals.SSHKey = %q, want empty (cloud-init key is not a host SSH key)", cfg.Globals.SSHKey)
+	}
+	if cfg.Bootstrap.SSHKey != "" {
+		t.Errorf("Bootstrap.SSHKey = %q, want empty (operator sets host SSH explicitly)", cfg.Bootstrap.SSHKey)
+	}
+	written, err := os.ReadFile(cfgFile)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	if strings.Contains(string(written), "PRIVATE KEY") {
+		t.Error("private key material must never be written to the config file")
+	}
 	info, err := os.Stat(cfgFile)
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
 	if info.Mode().Perm() != 0o600 {
 		t.Errorf("config file mode = %v, want 0600", info.Mode().Perm())
+	}
+}
+
+// First-run setup never writes a host SSH key: the cloud-init keypair is for
+// future VMs, and host SSH credentials belong in [bootstrap], set explicitly.
+func TestSaveProxmoxSetupKeepsHostSSHUnset(t *testing.T) {
+	cfgFile := filepath.Join(t.TempDir(), "config.toml")
+	cleanup := setEnv(t,
+		"ARGUS_CONFIG", cfgFile,
+		"PROXMOX_HOST", "", "PROXMOX_TOKEN_ID", "", "PROXMOX_SECRET", "",
+		"PROXMOX_USERNAME", "", "PROXMOX_PASSWORD", "",
+	)
+	defer cleanup()
+
+	ciSSHKey := "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDTrailingOps workstation@laptop"
+
+	if err := SaveProxmoxSetup("https://pve.test:8006", "root@pam", true, ciSSHKey); err != nil {
+		t.Fatalf("SaveProxmoxSetup: %v", err)
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Defaults.CISSHKey != ciSSHKey {
+		t.Errorf("Defaults.CISSHKey = %q, want %q", cfg.Defaults.CISSHKey, ciSSHKey)
+	}
+	if cfg.Globals.SSHKey != "" {
+		t.Errorf("Globals.SSHKey = %q, want empty", cfg.Globals.SSHKey)
+	}
+	if cfg.Bootstrap.SSHKey != "" {
+		t.Errorf("Bootstrap.SSHKey = %q, want empty", cfg.Bootstrap.SSHKey)
 	}
 }
 
@@ -476,6 +529,7 @@ func TestSaveConfigRoundTrip(t *testing.T) {
 			Bridge:     "vmbr1",
 			OSType:     "l26",
 			CIUser:     "ci-user",
+			CISSHKey:   "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP2Y1nZ0Zq0m1cVC1kEQ3sQxW7pYbGhKd6TJXK9ZcQ1a argus@lab",
 			CIIPConfig: "ip=dhcp",
 			Nameserver: "8.8.8.8",
 		},
@@ -595,6 +649,14 @@ func TestSaveConfigRoundTrip(t *testing.T) {
 	}
 	if loaded.Defaults.CIUser != orig.Defaults.CIUser {
 		t.Errorf("Defaults.CIUser: got %q want %q", loaded.Defaults.CIUser, orig.Defaults.CIUser)
+	}
+	if loaded.Defaults.CISSHKey != orig.Defaults.CISSHKey {
+		t.Errorf("Defaults.CISSHKey: got %q want %q", loaded.Defaults.CISSHKey, orig.Defaults.CISSHKey)
+	}
+	if raw, err := os.ReadFile(cfgFile); err != nil {
+		t.Errorf("read config: %v", err)
+	} else if strings.Contains(string(raw), "PRIVATE KEY") {
+		t.Error("config file must never contain private key material")
 	}
 
 	// Salt
@@ -815,5 +877,135 @@ func TestApplyGlobalsDefaultsACMEProvisioner(t *testing.T) {
 	cfg.ApplyGlobals()
 	if cfg.StepCA.ACMEProvisioner != "internal" {
 		t.Errorf("explicit ACMEProvisioner overwritten: %q", cfg.StepCA.ACMEProvisioner)
+	}
+}
+
+func TestSaveProxmoxTokenSetup(t *testing.T) {
+	cfgFile := filepath.Join(t.TempDir(), "config.toml")
+	cleanup := setEnv(t,
+		"ARGUS_CONFIG", cfgFile,
+		"PROXMOX_HOST", "", "PROXMOX_TOKEN_ID", "", "PROXMOX_SECRET", "",
+		"PROXMOX_USERNAME", "", "PROXMOX_PASSWORD", "",
+	)
+	defer cleanup()
+
+	ciSSHKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP2Y1nZ0Zq0m1cVC1kEQ3sQxW7pYbGhKd6TJXK9ZcQ1a argus@pve"
+
+	if err := SaveProxmoxTokenSetup("https://pve.test:8006", "root@pam!argus", false, ciSSHKey); err != nil {
+		t.Fatalf("SaveProxmoxTokenSetup: %v", err)
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.TokenID != "root@pam!argus" {
+		t.Errorf("TokenID = %q, want root@pam!argus", cfg.TokenID)
+	}
+	if cfg.Username != "" {
+		t.Errorf("Username = %q, want empty (token mode writes token_id only)", cfg.Username)
+	}
+	if cfg.Insecure {
+		t.Error("Insecure should be false")
+	}
+	if cfg.Defaults.CISSHKey != ciSSHKey {
+		t.Errorf("CISSHKey = %q, want %q", cfg.Defaults.CISSHKey, ciSSHKey)
+	}
+
+	written, err := os.ReadFile(cfgFile)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	content := string(written)
+	if !strings.Contains(content, `token_id = "root@pam!argus"`) {
+		t.Errorf("config should record token_id:\n%s", content)
+	}
+	if strings.Contains(content, "username") {
+		t.Errorf("token-mode config must not contain a username line:\n%s", content)
+	}
+	if !strings.Contains(content, "proxmox_secret") {
+		t.Errorf("config header should point at the proxmox_secret keychain key:\n%s", content)
+	}
+	info, err := os.Stat(cfgFile)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("config mode = %o, want 600", info.Mode().Perm())
+	}
+}
+
+// ── ResolveSaltAPI ───────────────────────────────────────────────────────────
+
+func TestResolveSaltAPIPreferenceOrder(t *testing.T) {
+	cfg := &Config{
+		Host: "https://pve.example.com:8006",
+	}
+	cfg.Salt.URL = "https://salt.example.com:8000"
+	cfg.Salt.Username = "saltuser"
+	cfg.Salt.MasterMinion = "salt-master"
+
+	// [salt] is the source of truth when [bootstrap] is unset.
+	r := cfg.ResolveSaltAPI()
+	if r.APIURL != "https://salt.example.com:8000" {
+		t.Errorf("APIURL = %q, want [salt] url", r.APIURL)
+	}
+	if r.APIUser != "saltuser" {
+		t.Errorf("APIUser = %q, want [salt] username", r.APIUser)
+	}
+	if r.MasterID != "salt-master" {
+		t.Errorf("MasterID = %q, want [salt] master_minion", r.MasterID)
+	}
+
+	// [bootstrap] salt_* are overrides and win over [salt].
+	cfg.Bootstrap.SaltAPIURL = "https://other:8000"
+	cfg.Bootstrap.SaltAPIUser = "otheruser"
+	cfg.Bootstrap.SaltMasterID = "other-master"
+	r = cfg.ResolveSaltAPI()
+	if r.APIURL != "https://other:8000" || r.APIUser != "otheruser" || r.MasterID != "other-master" {
+		t.Errorf("overrides not honored: %+v", r)
+	}
+}
+
+func TestResolveSaltAPIDerivedDefaults(t *testing.T) {
+	// Nothing configured: URL derives from the Proxmox host (port 8000),
+	// user defaults to saltapi, master stays empty for the caller.
+	cfg := &Config{Host: "https://pve.example.com:8006"}
+	r := cfg.ResolveSaltAPI()
+	if r.APIURL != "https://pve.example.com:8000" {
+		t.Errorf("APIURL = %q, want derived https://pve.example.com:8000", r.APIURL)
+	}
+	if r.APIUser != "saltapi" {
+		t.Errorf("APIUser = %q, want saltapi", r.APIUser)
+	}
+	if r.MasterID != "" {
+		t.Errorf("MasterID = %q, want empty (caller substitutes node name)", r.MasterID)
+	}
+
+	// Host without scheme or port still derives sanely.
+	cfg = &Config{Host: "pve.example.com"}
+	if got := cfg.ResolveSaltAPI().APIURL; got != "https://pve.example.com:8000" {
+		t.Errorf("schemeless host derived %q", got)
+	}
+
+	// Unparseable host: no derived URL, caller falls back.
+	cfg = &Config{Host: ""}
+	if got := cfg.ResolveSaltAPI().APIURL; got != "" {
+		t.Errorf("empty host derived %q, want empty", got)
+	}
+}
+
+func TestApplyGlobalsDoesNotDefaultBootstrapSaltUser(t *testing.T) {
+	// The old ApplyGlobals defaulted Bootstrap.SaltAPIUser to "saltapi",
+	// which shadowed [salt] username in the override precedence. It must
+	// stay empty so ResolveSaltAPI can derive from [salt].
+	cfg := &Config{}
+	cfg.Salt.Username = "saltuser"
+	cfg.ApplyGlobals()
+	if cfg.Bootstrap.SaltAPIUser != "" {
+		t.Errorf("ApplyGlobals set Bootstrap.SaltAPIUser = %q, want empty (derive at use time)", cfg.Bootstrap.SaltAPIUser)
+	}
+	if got := cfg.ResolveSaltAPI().APIUser; got != "saltuser" {
+		t.Errorf("ResolveSaltAPI().APIUser = %q, want saltuser from [salt]", got)
 	}
 }

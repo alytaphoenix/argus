@@ -124,11 +124,11 @@ func (m ServicesModel) viewTrueNAS(height int) string {
 				b.WriteString(styleDim.Render(fmt.Sprintf("  … %d more pools\n", len(s.Pools)-i)))
 				break
 			}
-			dot := lipgloss.NewStyle().Foreground(colorGreen).Render("●")
+			dot := styleRunning.Render("●")
 			if !p.Healthy {
-				dot = lipgloss.NewStyle().Foreground(colorRed).Render("●")
+				dot = styleStopped.Render("●")
 			} else if p.Status != "ONLINE" {
-				dot = lipgloss.NewStyle().Foreground(colorYellow).Render("●")
+				dot = stylePaused.Render("●")
 			}
 			used := fmtBytes(p.Allocated)
 			free := fmtBytes(p.Free)
@@ -137,7 +137,7 @@ func (m ServicesModel) viewTrueNAS(height int) string {
 			if i == m.trueNASCursor {
 				b.WriteString(styleSelected.Render(row) + "\n")
 			} else if !p.Healthy {
-				b.WriteString(lipgloss.NewStyle().Foreground(colorRed).Render(row) + "\n")
+				b.WriteString(styleStopped.Render(row) + "\n")
 			} else {
 				b.WriteString(row + "\n")
 			}
@@ -173,12 +173,10 @@ func (m ServicesModel) viewTrueNAS(height int) string {
 			}
 		}
 		if len(running) > 0 {
-			b.WriteString(lipgloss.NewStyle().Foreground(colorGreen).
-				Render("  ● Services: "+strings.Join(running, " · ")) + "\n")
+			b.WriteString(styleRunning.Render("  ● Services: "+strings.Join(running, " · ")) + "\n")
 		}
 		if len(stopped) > 0 {
-			b.WriteString(lipgloss.NewStyle().Foreground(colorRed).
-				Render("  ● Stopped:  "+strings.Join(stopped, " · ")) + "\n")
+			b.WriteString(styleStopped.Render("  ● Stopped:  "+strings.Join(stopped, " · ")) + "\n")
 		}
 	}
 

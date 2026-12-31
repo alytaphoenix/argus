@@ -21,7 +21,13 @@ cmd/metrics-server   Standalone Prometheus exporter
 cmd/mcp-server       MCP stdio server
 api/                 HTTP/Salt/Proxmox/... clients, one file per integration
 bootstrap/           Salt installer, platform planner, formula materialization
-formula/             Opinionated Salt formula registry and dependency resolver
+formula/             Opinionated Salt formula registry, dependency resolver, stack conversion
+stack/               TOML service-stack schema, validation, Compose/SLS renderers,
+                     app catalog, and the new-service generator
+stackrun/            Shared stack apply orchestration (plan, provision, apply,
+                     record, register) used by both the CLI and the TUI wizard
+recipe/              Shareable stack recipes: index/fetch/sha256-verify/install/
+                     publish against static HTTP(S) recipe servers
 config/              TOML + environment loading, validation, config editor I/O
 db/                  SQLite schema, migrations, and query helpers
 keyring/             OS keychain wrapper (macOS Keychain, Secret Service, Windows)
@@ -44,13 +50,14 @@ Navigation:
 - `H` opens the help overlay.
 - `q` / `ctrl+c` quits (except inside text forms that consume the key).
 
-Top-level sections:
+Top-level sections (all always visible; unconfigured integrations show an
+inline "not configured" state — see below):
 
 1. Proxmox nodes and guests
-2. Salt minions (optional)
-3. Orchestrator: keys, pending VMs, cluster pillar, Bootstrap
-4. Bootstrap: platform readiness + Salt formula registry
-5. Nomad jobs (optional)
+2. Salt minions
+3. Orchestrator: keys, pending VMs, cluster pillar, Bootstrap checklist
+4. Platform: bootstrap installer + Salt formula registry
+5. Nomad jobs
 6. Profiles: cloud-init and Salt profiles
 7. Metrics: Prometheus, local history, Loki
 8. Services: health checks, DNS, certificates, TrueNAS, Home Assistant
@@ -64,9 +71,11 @@ Top-level sections:
 16. Settings
 17. Keys / credentials
 
-Some screens are hidden when their integration is not configured (Salt,
-Nomad), while Orchestrator and Bootstrap remain available because Bootstrap is
-the guided setup path for those services.
+All sections are always present in a stable order (unconfigured ones render
+dimmed with a "not configured" hint) so tab positions never shift. `ctrl+p`
+opens a section palette for direct jumps. Screen models are constructed on
+first visit and preserved across section switches, and `esc`/`b` walk a
+back-stack of drill-down navigation.
 
 ## Data flow
 
@@ -77,16 +86,24 @@ the guided setup path for those services.
 - **Salt** uses the salt-api session login, caches the auth token, and refreshes
   it near expiry. Key management uses the wheel client; state application uses
   `local_async` and polls the job result.
-- **Bootstrap** checks the configured services, inventories Proxmox guests,
-  and only proposes provisioning when a service is missing. Existing guests
-  are treated as unmanaged and are never reprovisioned automatically.
+- **Orch → Bootstrap** (checklist) checks the configured services, inventories
+  Proxmox guests, and only proposes provisioning when a service is missing.
+  Existing guests are treated as unmanaged and are never reprovisioned
+  automatically.
 - **SQLite** stores profiles, provisioning history, service registry entries,
   health checks, metrics history, runbooks, maintenance schedules, cluster
   pillar entries, platform profiles, formula installations, and bootstrap
   runs. WAL mode is enabled; migrations are idempotent and run at open.
-- **Bootstrap** plans from live Proxmox/Salt/SSH state, installs Salt in an
-  isolated venv, materializes the formula registry under `/srv/salt/argus`,
-  applies states through salt-api, and records each run.
+- **Platform** (top-level tab, `argus bootstrap` CLI) plans from live
+  Proxmox/Salt/SSH state, installs Salt in an isolated venv, materializes the
+  formula registry under `/srv/salt/argus`, applies states through salt-api,
+  and records each run.
+- **Stacks** load from `~/.config/argus/stacks/*.toml`, render to a Compose
+  file plus `argus.<name>` SLS, and join the formula registry. Apply sends each
+  stack state to its declared `target` minion instead of the Salt master.
+- **Guest destroy** deletes a stopped VM/container through
+  `DELETE /nodes/<node>/<type>/<vmid>`, waits for the Proxmox task, and removes
+  the local provisioning row.
 - **Keychain** stores secrets that should not be written to disk. Config file
   values are fallbacks; keychain values win when present.
 

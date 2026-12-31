@@ -16,9 +16,11 @@ import (
 type cfgField struct {
 	label       string
 	hint        string
-	placeholder string // shown when empty; pressing enter pre-fills the input with this
+	placeholder string // shown as a dim hint when empty; never pre-filled into the input
 	isSecret    bool   // Keychain-managed; shown grayed out, not editable here
 	isBool      bool   // toggle with space/enter
+	isInt       bool   // value must parse as an integer on commit
+	isURL       bool   // value must be empty or an http(s) URL on commit
 	keychainKey string // for secret fields: the Keychain key name
 
 	get func(*config.Config) string
@@ -53,6 +55,16 @@ func strField(label, hint, placeholder string,
 	return &cfgField{label: label, hint: hint, placeholder: placeholder, get: get, set: set}
 }
 
+// urlField is a strField whose value must be empty or an http(s) URL —
+// validated on commit so a typo like "pve.local:8006" never gets saved.
+func urlField(label, hint, placeholder string,
+	get func(*config.Config) string,
+	set func(*config.Config, string)) *cfgField {
+	f := strField(label, hint, placeholder, get, set)
+	f.isURL = true
+	return f
+}
+
 func boolField(label, hint string,
 	get func(*config.Config) bool,
 	set func(*config.Config, bool)) *cfgField {
@@ -77,6 +89,7 @@ func intField(label, hint, placeholder string,
 		label:       label,
 		hint:        hint,
 		placeholder: placeholder,
+		isInt:       true,
 		get: func(c *config.Config) string {
 			if n := get(c); n != 0 {
 				return strconv.Itoa(n)
@@ -104,13 +117,44 @@ func secretField(label, hint, keychainKey string) *cfgField {
 	}
 }
 
+// concatFields joins field groups into one slice (Go cannot mix variadic
+// expansions with regular arguments in a single append call).
+func concatFields(groups ...[]*cfgField) []*cfgField {
+	var out []*cfgField
+	for _, g := range groups {
+		out = append(out, g...)
+	}
+	return out
+}
+
+// servarrAppFields returns the five editable fields for one *arr app: URL,
+// API key (Keychain-backed), insecure toggle, and the Proxmox VMID/node used
+// for status badges. keyHint describes where to find the key in the app's UI.
+func servarrAppFields(name, urlPlaceholder, keyHint, apiKey string, get func(*config.Config) *config.ServarrAppConfig) []*cfgField {
+	return []*cfgField{
+		urlField(name+" url", name, urlPlaceholder,
+			func(c *config.Config) string { return get(c).URL },
+			func(c *config.Config, v string) { get(c).URL = v }),
+		secretField(name+" api_key", keyHint+" — store via Keys screen", apiKey),
+		boolField(name+" insecure", "skip TLS verify for "+name,
+			func(c *config.Config) bool { return get(c).Insecure },
+			func(c *config.Config, v bool) { get(c).Insecure = v }),
+		intField(name+" vmid", "Proxmox VMID of the "+name+" VM (for status badge)", "0",
+			func(c *config.Config) int { return get(c).VMID },
+			func(c *config.Config, v int) { get(c).VMID = v }),
+		strField(name+" vm_node", "Proxmox node hosting "+name, "pve1",
+			func(c *config.Config) string { return get(c).VMNode },
+			func(c *config.Config, v string) { get(c).VMNode = v }),
+	}
+}
+
 func buildCfgSections(cfg *config.Config) []cfgSection {
 	_ = cfg // sections reference cfg via closures
 	return []cfgSection{
 		{
 			title: "Proxmox",
 			fields: []*cfgField{
-				strField("host", "required: Proxmox VE API address", "https://pve.homelab.local:8006",
+				urlField("host", "required: Proxmox VE API address", "https://pve.homelab.local:8006",
 					func(c *config.Config) string { return c.Host },
 					func(c *config.Config, v string) { c.Host = v }),
 				strField("token_id", "API token (Datacenter→Permissions→API Tokens)", "user@pam!argus",
@@ -170,6 +214,9 @@ func buildCfgSections(cfg *config.Config) []cfgSection {
 				strField("ostype", "guest OS type", "l26",
 					func(c *config.Config) string { return c.Defaults.OSType },
 					func(c *config.Config, v string) { c.Defaults.OSType = v }),
+				strField("ssh_user", "default SSH user for new VMs", "ubuntu",
+					func(c *config.Config) string { return c.Defaults.SSHUser },
+					func(c *config.Config, v string) { c.Defaults.SSHUser = v }),
 				strField("ci_user", "cloud-init username", "ubuntu",
 					func(c *config.Config) string { return c.Defaults.CIUser },
 					func(c *config.Config, v string) { c.Defaults.CIUser = v }),
@@ -182,6 +229,9 @@ func buildCfgSections(cfg *config.Config) []cfgSection {
 				strField("nameserver", "DNS server for new VMs", "1.1.1.1",
 					func(c *config.Config) string { return c.Defaults.Nameserver },
 					func(c *config.Config, v string) { c.Defaults.Nameserver = v }),
+				strField("searchdomain", "DNS search domain for new VMs", "homelab.local",
+					func(c *config.Config) string { return c.Defaults.SearchDomain },
+					func(c *config.Config, v string) { c.Defaults.SearchDomain = v }),
 				strField("backup_storage", "Proxmox storage ID for backup listing e.g. pbs", "pbs",
 					func(c *config.Config) string { return c.Defaults.BackupStorage },
 					func(c *config.Config, v string) { c.Defaults.BackupStorage = v }),
@@ -190,7 +240,7 @@ func buildCfgSections(cfg *config.Config) []cfgSection {
 		{
 			title: "Salt",
 			fields: []*cfgField{
-				strField("url", "salt-api endpoint", "https://salt.homelab.local:8000",
+				urlField("url", "salt-api endpoint", "https://salt.homelab.local:8000",
 					func(c *config.Config) string { return c.Salt.URL },
 					func(c *config.Config, v string) { c.Salt.URL = v }),
 				strField("username", "salt-api user", "saltapi",
@@ -217,7 +267,7 @@ func buildCfgSections(cfg *config.Config) []cfgSection {
 		{
 			title: "Nomad",
 			fields: []*cfgField{
-				strField("url", "Nomad API endpoint", "http://nomad.homelab.local:4646",
+				urlField("url", "Nomad API endpoint", "http://nomad.homelab.local:4646",
 					func(c *config.Config) string { return c.Nomad.URL },
 					func(c *config.Config, v string) { c.Nomad.URL = v }),
 				secretField("token", "ACL token (leave unset if ACLs are disabled)", gkr.KeyNomadToken),
@@ -226,14 +276,14 @@ func buildCfgSections(cfg *config.Config) []cfgSection {
 		{
 			title: "Metrics",
 			fields: []*cfgField{
-				strField("prometheus url", "Prometheus query endpoint", "http://prometheus.homelab.local:9090",
+				urlField("prometheus url", "Prometheus query endpoint", "http://prometheus.homelab.local:9090",
 					func(c *config.Config) string { return c.Prometheus.URL },
 					func(c *config.Config, v string) { c.Prometheus.URL = v }),
 				secretField("prometheus token", "Bearer token if auth enabled", gkr.KeyPrometheusToken),
 				strField("prometheus listen", "bind address for argus's own /metrics endpoint", ":9099",
 					func(c *config.Config) string { return c.Prometheus.Listen },
 					func(c *config.Config, v string) { c.Prometheus.Listen = v }),
-				strField("loki url", "Loki log query endpoint", "http://loki.homelab.local:3100",
+				urlField("loki url", "Loki log query endpoint", "http://loki.homelab.local:3100",
 					func(c *config.Config) string { return c.Loki.URL },
 					func(c *config.Config, v string) { c.Loki.URL = v }),
 				secretField("loki token", "Bearer token if Loki is behind an auth proxy", gkr.KeyLokiToken),
@@ -245,127 +295,101 @@ func buildCfgSections(cfg *config.Config) []cfgSection {
 		{
 			title: "Security",
 			fields: []*cfgField{
-				strField("crowdsec url", "CrowdSec LAPI address", "http://localhost:8080",
+				urlField("crowdsec url", "CrowdSec LAPI address", "http://localhost:8080",
 					func(c *config.Config) string { return c.CrowdSec.URL },
 					func(c *config.Config, v string) { c.CrowdSec.URL = v }),
 				secretField("crowdsec api_key", "cscli bouncers add argus", gkr.KeyCrowdSecAPIKey),
-				strField("wazuh url", "Wazuh REST API", "https://wazuh-manager.homelab.local:55000",
+				urlField("wazuh url", "Wazuh REST API", "https://wazuh-manager.homelab.local:55000",
 					func(c *config.Config) string { return c.Wazuh.URL },
 					func(c *config.Config, v string) { c.Wazuh.URL = v }),
 				strField("wazuh username", "Wazuh API user", "wazuh-wui",
 					func(c *config.Config) string { return c.Wazuh.Username },
 					func(c *config.Config, v string) { c.Wazuh.Username = v }),
 				secretField("wazuh password", "Wazuh API password — store via Keys screen", gkr.KeyWazuhPassword),
+				boolField("wazuh insecure", "skip TLS verify (default off; set only for self-signed certs you cannot trust)",
+					func(c *config.Config) bool { return c.Wazuh.Insecure != nil && *c.Wazuh.Insecure },
+					func(c *config.Config, v bool) { c.Wazuh.Insecure = &v }),
 			},
 		},
 		{
 			title: "Services",
 			fields: []*cfgField{
-				strField("truenas url", "TrueNAS REST API", "https://truenas.homelab.local",
+				urlField("truenas url", "TrueNAS REST API", "https://truenas.homelab.local",
 					func(c *config.Config) string { return c.TrueNAS.URL },
 					func(c *config.Config, v string) { c.TrueNAS.URL = v }),
 				secretField("truenas api_key", "TrueNAS → System → API Keys → Add", gkr.KeyTrueNASAPIKey),
 				boolField("truenas insecure", "skip TLS verify for TrueNAS",
 					func(c *config.Config) bool { return c.TrueNAS.Insecure },
 					func(c *config.Config, v bool) { c.TrueNAS.Insecure = v }),
-				strField("technitium url", "Technitium DNS admin API", "http://dns.homelab.local:5380",
+				urlField("technitium url", "Technitium DNS admin API", "http://dns.homelab.local:5380",
 					func(c *config.Config) string { return c.Technitium.URL },
 					func(c *config.Config, v string) { c.Technitium.URL = v }),
 				secretField("technitium token", "Technitium → Settings → API Keys", gkr.KeyTechnitiumToken),
-				strField("stepca url", "step-ca API", "https://ca.homelab.local:8443",
+				urlField("stepca url", "step-ca API", "https://ca.homelab.local:8443",
 					func(c *config.Config) string { return c.StepCA.URL },
 					func(c *config.Config, v string) { c.StepCA.URL = v }),
 				strField("stepca fingerprint", "run: step ca fingerprint", "",
 					func(c *config.Config) string { return c.StepCA.Fingerprint },
 					func(c *config.Config, v string) { c.StepCA.Fingerprint = v }),
-				strField("matchbox url", "Matchbox PXE server", "http://matchbox.homelab.local:8080",
+				strField("stepca acme_provisioner", "ACME provisioner name (default acme)", "acme",
+					func(c *config.Config) string { return c.StepCA.ACMEProvisioner },
+					func(c *config.Config, v string) { c.StepCA.ACMEProvisioner = v }),
+				urlField("stepca acme_url", "explicit ACME directory URL (default derived from url + provisioner)", "",
+					func(c *config.Config) string { return c.StepCA.ACMEURL },
+					func(c *config.Config, v string) { c.StepCA.ACMEURL = v }),
+				strField("traefik ingress_ip", "Traefik ingress IP for service DNS/TLS (default: Proxmox host)", "192.168.1.10",
+					func(c *config.Config) string { return c.Traefik.IngressIP },
+					func(c *config.Config, v string) { c.Traefik.IngressIP = v }),
+				urlField("matchbox url", "Matchbox PXE server", "http://matchbox.homelab.local:8080",
 					func(c *config.Config) string { return c.Matchbox.URL },
 					func(c *config.Config, v string) { c.Matchbox.URL = v }),
 				secretField("matchbox token", "optional Bearer token if Matchbox is behind auth", gkr.KeyMatchboxToken),
-				strField("homeassistant url", "Home Assistant API", "http://homeassistant.local:8123",
+				urlField("homeassistant url", "Home Assistant API", "http://homeassistant.local:8123",
 					func(c *config.Config) string { return c.HomeAssistant.URL },
 					func(c *config.Config, v string) { c.HomeAssistant.URL = v }),
 				secretField("homeassistant token", "HA → Profile → Long-Lived Access Tokens", gkr.KeyHAToken),
 				boolField("homeassistant insecure", "skip TLS verify for HA",
 					func(c *config.Config) bool { return c.HomeAssistant.Insecure },
 					func(c *config.Config, v bool) { c.HomeAssistant.Insecure = v }),
-				strField("hermes url", "Hermes agent API", "http://hermes.homelab.local:8080",
-					func(c *config.Config) string { return c.Hermes.URL },
-					func(c *config.Config, v string) { c.Hermes.URL = v }),
-				secretField("hermes api_key", "Bearer token if Hermes auth is enabled", gkr.KeyHermesAPIKey),
-				strField("hermes salt_target", "minion ID where Hermes + signal-cli run", "hermes",
-					func(c *config.Config) string { return c.Hermes.SaltTarget },
-					func(c *config.Config, v string) { c.Hermes.SaltTarget = v }),
-				strField("hermes signal_phone", "Signal account in E.164 format", "+15555550100",
-					func(c *config.Config) string { return c.Hermes.SignalPhone },
-					func(c *config.Config, v string) { c.Hermes.SignalPhone = v }),
 			},
 		},
 		{
 			title: "Media",
-			fields: []*cfgField{
-				strField("plex url", "Plex Media Server", "http://192.168.1.50:32400",
-					func(c *config.Config) string { return c.Plex.URL },
-					func(c *config.Config, v string) { c.Plex.URL = v }),
-				secretField("plex token", "X-Plex-Token — store via Keys screen (key: plex_token)", gkr.KeyPlexToken),
-				boolField("plex insecure", "skip TLS verify for Plex",
-					func(c *config.Config) bool { return c.Plex.Insecure },
-					func(c *config.Config, v bool) { c.Plex.Insecure = v }),
-				intField("plex vmid", "Proxmox VMID of the Plex VM (for status badge)", "0",
-					func(c *config.Config) int { return c.Plex.VMID },
-					func(c *config.Config, v int) { c.Plex.VMID = v }),
-				strField("plex vm_node", "Proxmox node hosting Plex", "pve1",
-					func(c *config.Config) string { return c.Plex.VMNode },
-					func(c *config.Config, v string) { c.Plex.VMNode = v }),
-				strField("sonarr url", "Sonarr", "http://192.168.1.50:8989",
-					func(c *config.Config) string { return c.Servarr.Sonarr.URL },
-					func(c *config.Config, v string) { c.Servarr.Sonarr.URL = v }),
-				strField("sonarr api_key", "Sonarr → Settings → General → API Key", "",
-					func(c *config.Config) string { return c.Servarr.Sonarr.APIKey },
-					func(c *config.Config, v string) { c.Servarr.Sonarr.APIKey = v }),
-				strField("radarr url", "Radarr", "http://192.168.1.50:7878",
-					func(c *config.Config) string { return c.Servarr.Radarr.URL },
-					func(c *config.Config, v string) { c.Servarr.Radarr.URL = v }),
-				strField("radarr api_key", "Radarr → Settings → General → API Key", "",
-					func(c *config.Config) string { return c.Servarr.Radarr.APIKey },
-					func(c *config.Config, v string) { c.Servarr.Radarr.APIKey = v }),
-				strField("lidarr url", "Lidarr", "http://192.168.1.50:8686",
-					func(c *config.Config) string { return c.Servarr.Lidarr.URL },
-					func(c *config.Config, v string) { c.Servarr.Lidarr.URL = v }),
-				strField("lidarr api_key", "Lidarr → Settings → General → API Key", "",
-					func(c *config.Config) string { return c.Servarr.Lidarr.APIKey },
-					func(c *config.Config, v string) { c.Servarr.Lidarr.APIKey = v }),
-				strField("readarr url", "Readarr", "http://192.168.1.50:8787",
-					func(c *config.Config) string { return c.Servarr.Readarr.URL },
-					func(c *config.Config, v string) { c.Servarr.Readarr.URL = v }),
-				strField("readarr api_key", "Readarr → Settings → General → API Key", "",
-					func(c *config.Config) string { return c.Servarr.Readarr.APIKey },
-					func(c *config.Config, v string) { c.Servarr.Readarr.APIKey = v }),
-				strField("prowlarr url", "Prowlarr", "http://192.168.1.50:9696",
-					func(c *config.Config) string { return c.Servarr.Prowlarr.URL },
-					func(c *config.Config, v string) { c.Servarr.Prowlarr.URL = v }),
-				strField("prowlarr api_key", "Prowlarr → Settings → General → API Key", "",
-					func(c *config.Config) string { return c.Servarr.Prowlarr.APIKey },
-					func(c *config.Config, v string) { c.Servarr.Prowlarr.APIKey = v }),
-				strField("bazarr url", "Bazarr", "http://192.168.1.50:6767",
-					func(c *config.Config) string { return c.Servarr.Bazarr.URL },
-					func(c *config.Config, v string) { c.Servarr.Bazarr.URL = v }),
-				strField("bazarr api_key", "Bazarr → Settings → General → API Key", "",
-					func(c *config.Config) string { return c.Servarr.Bazarr.APIKey },
-					func(c *config.Config, v string) { c.Servarr.Bazarr.APIKey = v }),
-				strField("overseerr url", "Overseerr", "http://192.168.1.50:5055",
-					func(c *config.Config) string { return c.Servarr.Overseerr.URL },
-					func(c *config.Config, v string) { c.Servarr.Overseerr.URL = v }),
-				strField("overseerr api_key", "Overseerr → Settings → General → API Key", "",
-					func(c *config.Config) string { return c.Servarr.Overseerr.APIKey },
-					func(c *config.Config, v string) { c.Servarr.Overseerr.APIKey = v }),
-				strField("tautulli url", "Tautulli", "http://192.168.1.50:8181",
-					func(c *config.Config) string { return c.Servarr.Tautulli.URL },
-					func(c *config.Config, v string) { c.Servarr.Tautulli.URL = v }),
-				strField("tautulli api_key", "Tautulli → Settings → Web Interface → API Key", "",
-					func(c *config.Config) string { return c.Servarr.Tautulli.APIKey },
-					func(c *config.Config, v string) { c.Servarr.Tautulli.APIKey = v }),
-			},
+			fields: concatFields(
+				[]*cfgField{
+					urlField("plex url", "Plex Media Server", "http://192.168.1.50:32400",
+						func(c *config.Config) string { return c.Plex.URL },
+						func(c *config.Config, v string) { c.Plex.URL = v }),
+					secretField("plex token", "X-Plex-Token — store via Keys screen (key: plex_token)", gkr.KeyPlexToken),
+					boolField("plex insecure", "skip TLS verify for Plex",
+						func(c *config.Config) bool { return c.Plex.Insecure },
+						func(c *config.Config, v bool) { c.Plex.Insecure = v }),
+					intField("plex vmid", "Proxmox VMID of the Plex VM (for status badge)", "0",
+						func(c *config.Config) int { return c.Plex.VMID },
+						func(c *config.Config, v int) { c.Plex.VMID = v }),
+					strField("plex vm_node", "Proxmox node hosting Plex", "pve1",
+						func(c *config.Config) string { return c.Plex.VMNode },
+						func(c *config.Config, v string) { c.Plex.VMNode = v }),
+				},
+				servarrAppFields("sonarr", "http://192.168.1.50:8989", "Sonarr → Settings → General → API Key", gkr.KeySonarrAPIKey,
+					func(c *config.Config) *config.ServarrAppConfig { return &c.Servarr.Sonarr }),
+				servarrAppFields("radarr", "http://192.168.1.50:7878", "Radarr → Settings → General → API Key", gkr.KeyRadarrAPIKey,
+					func(c *config.Config) *config.ServarrAppConfig { return &c.Servarr.Radarr }),
+				servarrAppFields("lidarr", "http://192.168.1.50:8686", "Lidarr → Settings → General → API Key", gkr.KeyLidarrAPIKey,
+					func(c *config.Config) *config.ServarrAppConfig { return &c.Servarr.Lidarr }),
+				servarrAppFields("readarr", "http://192.168.1.50:8787", "Readarr → Settings → General → API Key", gkr.KeyReadarrAPIKey,
+					func(c *config.Config) *config.ServarrAppConfig { return &c.Servarr.Readarr }),
+				servarrAppFields("whisparr", "http://192.168.1.50:6969", "Whisparr → Settings → General → API Key", gkr.KeyWhisparrAPIKey,
+					func(c *config.Config) *config.ServarrAppConfig { return &c.Servarr.Whisparr }),
+				servarrAppFields("prowlarr", "http://192.168.1.50:9696", "Prowlarr → Settings → General → API Key", gkr.KeyProwlarrAPIKey,
+					func(c *config.Config) *config.ServarrAppConfig { return &c.Servarr.Prowlarr }),
+				servarrAppFields("bazarr", "http://192.168.1.50:6767", "Bazarr → Settings → General → API Key", gkr.KeyBazarrAPIKey,
+					func(c *config.Config) *config.ServarrAppConfig { return &c.Servarr.Bazarr }),
+				servarrAppFields("overseerr", "http://192.168.1.50:5055", "Overseerr → Settings → General → API Key", gkr.KeyOverseerrAPIKey,
+					func(c *config.Config) *config.ServarrAppConfig { return &c.Servarr.Overseerr }),
+				servarrAppFields("tautulli", "http://192.168.1.50:8181", "Tautulli → Settings → Web Interface → API Key", gkr.KeyTautulliAPIKey,
+					func(c *config.Config) *config.ServarrAppConfig { return &c.Servarr.Tautulli }),
+			),
 		},
 		{
 			title: "AI",
@@ -374,6 +398,89 @@ func buildCfgSections(cfg *config.Config) []cfgSection {
 				strField("model", "leave empty for default (claude-sonnet-4-6)", "claude-sonnet-4-6",
 					func(c *config.Config) string { return c.Claude.Model },
 					func(c *config.Config, v string) { c.Claude.Model = v }),
+			},
+		},
+		{
+			title: "Platform Bootstrap",
+			fields: []*cfgField{
+				strField("ssh_user", "SSH user for the Proxmox host (default root)", "root",
+					func(c *config.Config) string { return c.Bootstrap.SSHUser },
+					func(c *config.Config, v string) { c.Bootstrap.SSHUser = v }),
+				strField("ssh_key", "host SSH private key path — NOT the cloud-init VM key; empty = ssh-agent", "~/.ssh/id_ed25519",
+					func(c *config.Config) string { return c.Bootstrap.SSHKey },
+					func(c *config.Config, v string) { c.Bootstrap.SSHKey = v }),
+				strField("salt_master_id", "optional override — defaults to [salt] master_minion, then node name", "proxmox",
+					func(c *config.Config) string { return c.Bootstrap.SaltMasterID },
+					func(c *config.Config, v string) { c.Bootstrap.SaltMasterID = v }),
+				urlField("salt_api_url", "optional override — defaults to [salt] url, then https://<host>:8000", "https://pve.homelab.local:8000",
+					func(c *config.Config) string { return c.Bootstrap.SaltAPIURL },
+					func(c *config.Config, v string) { c.Bootstrap.SaltAPIURL = v }),
+				strField("salt_api_user", "optional override — defaults to [salt] username, then saltapi", "saltapi",
+					func(c *config.Config) string { return c.Bootstrap.SaltAPIUser },
+					func(c *config.Config, v string) { c.Bootstrap.SaltAPIUser = v }),
+			},
+		},
+		{
+			title: "Hermes",
+			fields: []*cfgField{
+				urlField("url", "Hermes server URL", "http://hermes.homelab.local:8080",
+					func(c *config.Config) string { return c.Hermes.URL },
+					func(c *config.Config, v string) { c.Hermes.URL = v }),
+				secretField("api_key", "store via Keys screen", gkr.KeyHermesAPIKey),
+				boolField("insecure", "skip TLS verify for self-signed certs",
+					func(c *config.Config) bool { return c.Hermes.Insecure },
+					func(c *config.Config, v bool) { c.Hermes.Insecure = v }),
+				strField("salt_target", "minion ID where Hermes + signal-cli run", "hermes-vm",
+					func(c *config.Config) string { return c.Hermes.SaltTarget },
+					func(c *config.Config, v string) { c.Hermes.SaltTarget = v }),
+				strField("signal_phone", "registered Signal account number", "+15555550100",
+					func(c *config.Config) string { return c.Hermes.SignalPhone },
+					func(c *config.Config, v string) { c.Hermes.SignalPhone = v }),
+			},
+		},
+		{
+			title: "Tunnel",
+			fields: []*cfgField{
+				strField("tunnel_id", "Cloudflare tunnel UUID (leave empty to disable)", "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+					func(c *config.Config) string { return c.Tunnel.TunnelID },
+					func(c *config.Config, v string) { c.Tunnel.TunnelID = v }),
+				strField("node", "minion running cloudflared (default: salt master minion)", "pve",
+					func(c *config.Config) string { return c.Tunnel.Node },
+					func(c *config.Config, v string) { c.Tunnel.Node = v }),
+				strField("domain", "public zone for tunnel hostnames (default: globals.domain)", "example.com",
+					func(c *config.Config) string { return c.Tunnel.Domain },
+					func(c *config.Config, v string) { c.Tunnel.Domain = v }),
+				strField("credentials_file", "path on the node (default /etc/cloudflared/credentials.json)", "/etc/cloudflared/credentials.json",
+					func(c *config.Config) string { return c.Tunnel.CredentialsFile },
+					func(c *config.Config, v string) { c.Tunnel.CredentialsFile = v }),
+				strField("config_path", "path on the node (default /etc/cloudflared/config.yml)", "/etc/cloudflared/config.yml",
+					func(c *config.Config) string { return c.Tunnel.ConfigPath },
+					func(c *config.Config, v string) { c.Tunnel.ConfigPath = v }),
+			},
+		},
+		{
+			title: "SSO",
+			fields: []*cfgField{
+				strField("url", "provider internal URL for forward-auth (empty disables SSO)", "http://192.168.1.10:9091",
+					func(c *config.Config) string { return c.SSO.URL },
+					func(c *config.Config, v string) { c.SSO.URL = v }),
+				strField("portal", "public login URL (default https://auth.<domain>)", "https://auth.example.com",
+					func(c *config.Config) string { return c.SSO.Portal },
+					func(c *config.Config, v string) { c.SSO.Portal = v }),
+				strField("domain", "session cookie domain (default globals.domain)", "example.com",
+					func(c *config.Config) string { return c.SSO.Domain },
+					func(c *config.Config, v string) { c.SSO.Domain = v }),
+			},
+		},
+		{
+			title: "Homepage",
+			fields: []*cfgField{
+				strField("listen", "index server bind address (empty disables; loopback only unless behind auth)", "127.0.0.1:8080",
+					func(c *config.Config) string { return c.Homepage.Listen },
+					func(c *config.Config, v string) { c.Homepage.Listen = v }),
+				strField("title", "page heading (default Homelab)", "Homelab",
+					func(c *config.Config) string { return c.Homepage.Title },
+					func(c *config.Config, v string) { c.Homepage.Title = v }),
 			},
 		},
 	}
@@ -469,12 +576,12 @@ func (m ConfigEditorModel) handleNavKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.saved = false
 			return m, nil
 		}
-		// Start text editing: pre-fill with current value, or placeholder if empty.
-		cur := f.get(m.cfg)
-		if cur == "" {
-			cur = f.placeholder
-		}
-		m.input.SetValue(cur)
+		// Start text editing with the current value. The placeholder renders
+		// as a dim hint via the textinput's own Placeholder — it is NEVER
+		// pre-filled into the input, so pressing enter on an empty field
+		// clears it instead of saving an example value as real config.
+		m.input.Placeholder = f.placeholder
+		m.input.SetValue(f.get(m.cfg))
 		m.input.CursorEnd()
 		m.input.Focus()
 		m.editing = true
@@ -520,9 +627,27 @@ func (m ConfigEditorModel) handleEditKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		f := m.currentField()
 		if f != nil {
+			v := strings.TrimSpace(m.input.Value())
+			if f.isInt && v != "" {
+				if _, err := strconv.Atoi(v); err != nil {
+					// Reject unparseable integers instead of silently
+					// coercing them to 0 — stay in edit mode so the
+					// operator can fix the value.
+					m.errMsg = "invalid integer: " + v
+					return m, nil
+				}
+			}
+			if f.isURL && v != "" &&
+				!strings.HasPrefix(v, "http://") && !strings.HasPrefix(v, "https://") {
+				// Reject schemeless URLs — stay in edit mode so the
+				// operator can fix the value.
+				m.errMsg = "URL must start with http:// or https://: " + v
+				return m, nil
+			}
 			f.set(m.cfg, m.input.Value())
 			m.dirty = true
 			m.saved = false
+			m.errMsg = ""
 		}
 		m.input.Blur()
 		m.editing = false

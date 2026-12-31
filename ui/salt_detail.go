@@ -49,13 +49,19 @@ type SaltDetailModel struct {
 	saltProfs  []db.SaltProfile
 	profCursor int
 
+	// pendingApply gates state application behind an explicit y/Y confirm:
+	// applying a state to a minion must never fire on enter alone.
+	pendingApply      bool
+	pendingState      string
+	pendingProfile    string
+	pendingApplyLabel string
+
 	// polling state: maps jid → eventID for in-flight polls
 	polling map[string]int64
 }
 
 func NewSaltDetailModel(client *api.SaltClient, minion api.Minion, database *db.DB) SaltDetailModel {
-	s := spinner.New()
-	s.Spinner = spinner.Dot
+	s := newSpinner()
 
 	ti := textinput.New()
 	ti.Placeholder = "state name (blank = highstate)"
@@ -187,6 +193,23 @@ func (m SaltDetailModel) pollJobResult(jid string, eventID int64, attempt int) t
 }
 
 func (m SaltDetailModel) Update(msg tea.Msg) (SaltDetailModel, tea.Cmd) {
+	// ── apply confirmation ────────────────────────────────────────────────
+	if m.pendingApply {
+		if key, ok := msg.(tea.KeyMsg); ok {
+			if confirmAnswer(key.String()) {
+				state, profile := m.pendingState, m.pendingProfile
+				m.pendingApply = false
+				m.acting = true
+				m.notice = ""
+				return m, m.doApply(state, profile)
+			}
+			m.pendingApply = false
+			m.notice = "apply cancelled"
+			return m, nil
+		}
+		return m, nil
+	}
+
 	// ── apply sub-prompt: custom state ─────────────────────────────────────
 	if m.applyMode == saltApplyCustom {
 		switch msg := msg.(type) {
@@ -197,10 +220,16 @@ func (m SaltDetailModel) Update(msg tea.Msg) (SaltDetailModel, tea.Cmd) {
 				return m, nil
 			case "enter":
 				state := strings.TrimSpace(m.stateInput.Value())
+				if state == "" {
+					m.notice = "state is required"
+					return m, nil
+				}
 				m.applyMode = saltApplyNone
-				m.acting = true
-				m.notice = ""
-				return m, m.doApply(state, "")
+				m.pendingApply = true
+				m.pendingState = state
+				m.pendingProfile = ""
+				m.pendingApplyLabel = fmt.Sprintf("apply state %q to %s?", truncate(state, 40), m.minion.ID)
+				return m, nil
 			}
 		}
 		var cmd tea.Cmd
@@ -228,9 +257,11 @@ func (m SaltDetailModel) Update(msg tea.Msg) (SaltDetailModel, tea.Cmd) {
 				if m.profCursor < len(m.saltProfs) {
 					prof := m.saltProfs[m.profCursor]
 					m.applyMode = saltApplyNone
-					m.acting = true
-					m.notice = ""
-					return m, m.doApply(prof.States, prof.Name)
+					m.pendingApply = true
+					m.pendingState = prof.States
+					m.pendingProfile = prof.Name
+					m.pendingApplyLabel = fmt.Sprintf("apply profile %q to %s?", prof.Name, m.minion.ID)
+					return m, nil
 				}
 			}
 		}
@@ -346,11 +377,7 @@ func (m SaltDetailModel) View() string {
 	var sb strings.Builder
 	mn := m.minion
 
-	sb.WriteString(styleTitle.Render("⚡ argus") +
-		styleDim.Render(" › ") +
-		styleBold.Render("salt") +
-		styleDim.Render(" › ") +
-		styleBold.Render(mn.ID) + "\n\n")
+	sb.WriteString(renderHeader("salt", mn.ID) + "\n\n")
 
 	row := func(label, value string) {
 		sb.WriteString(fmt.Sprintf("  %-16s %s\n", styleDim.Render(label), value))
@@ -390,11 +417,15 @@ func (m SaltDetailModel) View() string {
 	}
 
 	// ── apply sub-prompts ──────────────────────────────────────────────────
+	if m.pendingApply {
+		sb.WriteString("\n" + renderConfirmPrompt(m.pendingApplyLabel))
+		return sb.String()
+	}
 	if m.applyMode == saltApplyCustom {
 		sb.WriteString("\n")
 		sb.WriteString(styleBold.Render("  Apply state") + "\n")
 		sb.WriteString(fmt.Sprintf("  %-16s %s\n", styleDim.Render("State"), m.stateInput.View()))
-		sb.WriteString(styleHelp.Render("  enter confirm  esc cancel") + "\n")
+		sb.WriteString(styleHelp.Render("  enter review · esc cancel") + "\n")
 		return sb.String()
 	}
 
@@ -474,4 +505,10 @@ func (m SaltDetailModel) View() string {
 	sb.WriteString(styleDim.Render("  "+strings.Repeat("─", max(m.width-4, 40))) + "\n")
 	sb.WriteString("  " + saltDetailHelpStr() + "\n")
 	return sb.String()
+}
+
+// capturesKeys: the custom-state input, the saved-profile picker, and the
+// apply confirmation all own keys.
+func (m SaltDetailModel) capturesKeys() bool {
+	return m.applyMode != saltApplyNone || m.pendingApply
 }

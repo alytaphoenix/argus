@@ -98,9 +98,15 @@ func (c *TechnitiumClient) Zones(ctx context.Context) ([]DNSZone, error) {
 }
 
 // Records returns all records in a zone (or for a specific domain if domain != "").
+// Technitium v15.6+ requires the domain parameter on /api/zones/records/get;
+// like the web console, an empty domain sends domain=<zone>&listZone=true,
+// which returns every record in the zone.
 func (c *TechnitiumClient) Records(ctx context.Context, zone, domain string) ([]DNSRecord, error) {
 	params := url.Values{"zone": {zone}}
-	if domain != "" {
+	if domain == "" {
+		params.Set("domain", zone)
+		params.Set("listZone", "true")
+	} else {
 		params.Set("domain", domain)
 	}
 	raw, err := c.get(ctx, "/api/zones/records/get", params)
@@ -201,15 +207,22 @@ func (c *TechnitiumClient) DeleteRecord(ctx context.Context, zone, domain, recTy
 }
 
 // Ping checks whether the Technitium API is reachable.
+// Ping checks reachability with deliberately invalid credentials. Technitium
+// answers bad logins with HTTP 200 + an error payload, which do() surfaces as
+// a "technitium: …" error — so any API-level or HTTP-level response proves
+// the server is up; only transport failures (connection refused, timeout)
+// mean it is down.
 func (c *TechnitiumClient) Ping(ctx context.Context) error {
 	_, err := c.get(ctx, "/api/user/login", url.Values{
 		"user":        {"check"},
 		"pass":        {"check"},
 		"includeInfo": {"false"},
 	})
-	// A 401/forbidden is still "reachable"; only network errors mean down.
-	if err != nil && strings.Contains(err.Error(), "HTTP") {
+	if err == nil {
 		return nil
+	}
+	if strings.HasPrefix(err.Error(), "technitium: ") || strings.Contains(err.Error(), "HTTP") {
+		return nil // server responded (auth error or HTTP status) — reachable
 	}
 	return err
 }

@@ -29,9 +29,10 @@ type StepCAClient struct {
 	// configured SHA-256 fingerprint, then used as the RootCAs for every
 	// subsequent request. This turns the fingerprint into a real trust anchor
 	// instead of merely disabling TLS verification.
-	mu     sync.Mutex
-	pinned bool
-	root   *CertInfo
+	mu      sync.Mutex
+	pinned  bool
+	root    *CertInfo
+	rootPEM []byte
 }
 
 // NewStepCAClient creates a client. Returns nil if URL is empty.
@@ -100,12 +101,37 @@ func (c *StepCAClient) ensurePinnedRoot(ctx context.Context) error {
 		tr.CloseIdleConnections()
 		c.pinned = true
 		c.root = info
+		c.rootPEM = pemBytes
 		return nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("stepca: root certificate unavailable")
 	}
 	return lastErr
+}
+
+// RootPEM returns the CA root certificate in PEM form, for embedding in
+// client configuration profiles (e.g. the Apple encrypted-DNS profile served
+// by the homepage). When a fingerprint is configured the root is fetched and
+// verified against it first; without one the root is fetched unverified from
+// /root, so callers should treat the result as trust-on-first-use.
+func (c *StepCAClient) RootPEM(ctx context.Context) ([]byte, error) {
+	if c.fingerprint != "" {
+		if err := c.ensurePinnedRoot(ctx); err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if len(c.rootPEM) == 0 {
+			return nil, fmt.Errorf("stepca: root certificate unavailable")
+		}
+		return c.rootPEM, nil
+	}
+	pemBytes, _, err := c.fetchRootAt(ctx, "/root")
+	if err != nil {
+		return nil, err
+	}
+	return pemBytes, nil
 }
 
 // StepCAHealth is the parsed response from GET /health.

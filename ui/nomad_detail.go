@@ -30,8 +30,7 @@ type NomadDetailModel struct {
 }
 
 func NewNomadDetailModel(client *api.NomadClient, job api.NomadJob, database *db.DB) NomadDetailModel {
-	s := spinner.New()
-	s.Spinner = spinner.Dot
+	s := newSpinner()
 	m := NomadDetailModel{
 		client:   client,
 		database: database,
@@ -129,11 +128,7 @@ func (m NomadDetailModel) View() string {
 	var sb strings.Builder
 	j := m.job
 
-	sb.WriteString(styleTitle.Render("⚡ argus") +
-		styleDim.Render(" › ") +
-		styleBold.Render("nomad") +
-		styleDim.Render(" › ") +
-		styleBold.Render(j.ID) + "\n\n")
+	sb.WriteString(renderHeader("nomad", j.ID) + "\n\n")
 
 	row := func(label, value string) {
 		sb.WriteString(fmt.Sprintf("  %-16s %s\n", styleDim.Render(label), value))
@@ -168,7 +163,7 @@ func (m NomadDetailModel) View() string {
 
 		header := fmt.Sprintf("  %-10s  %-20s  %-9s  %-16s  %s",
 			"ID", "TASK GROUP", "STATUS", "NODE", "AGE")
-		sb.WriteString(styleDim.Render(header) + "\n")
+		sb.WriteString(styleSubtle.Render(header) + "\n")
 
 		now := time.Now().UnixNano()
 		for _, a := range m.allocs {

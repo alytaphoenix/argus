@@ -40,8 +40,8 @@ make build-all
 ```
 
 Choose **Proxmox** → first-run setup if the config is missing. The setup screen
-tests the connection and stores the password in the OS keychain. On success it
-opens **Orch → Bootstrap**.
+tests the connection and stores the secret (API token or password — `ctrl+a`
+switches modes) in the OS keychain. On success it opens **Orch → Bootstrap**.
 
 ## Proxmox VE host (idempotent)
 

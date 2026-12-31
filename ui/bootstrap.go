@@ -17,6 +17,7 @@ import (
 	"github.com/alytaphoenix/argus/db"
 	"github.com/alytaphoenix/argus/formula"
 	gkr "github.com/alytaphoenix/argus/keyring"
+	"github.com/alytaphoenix/argus/stack"
 )
 
 type bootstrapPlanMsg struct {
@@ -60,9 +61,11 @@ type BootstrapModel struct {
 
 // NewBootstrapModel constructs the platform bootstrap/registry screen.
 func NewBootstrapModel(client *api.Client, salt *api.SaltClient, database *db.DB, cfg config.Config, sshPassword string) BootstrapModel {
-	sp := spinner.New()
-	sp.Spinner = spinner.Dot
+	sp := newSpinner()
 	registry, _ := formula.BuiltinRegistry()
+	if withUser, err := formula.WithStackDir(registry, stack.DefaultDir()); err == nil {
+		registry = withUser
+	}
 	return BootstrapModel{
 		client: client, salt: salt, database: database, cfg: cfg,
 		sshPassword: sshPassword, registry: registry,
@@ -77,36 +80,43 @@ func (m BootstrapModel) Init() tea.Cmd {
 }
 
 func (m BootstrapModel) manager() (*bootstrap.Manager, error) {
-	host := hostFromURL(m.cfg.Host)
+	return newBootstrapManager(m.cfg, m.client, m.salt, m.registry, m.sshPassword)
+}
+
+// newBootstrapManager builds the bootstrap.Manager every apply path in the
+// TUI uses (platform formulas and stack applies). SSH settings come from
+// [bootstrap] with [globals] fallbacks; Salt settings derive from [salt] via
+// ResolveSaltAPI, with the conventional "proxmox" master ID and
+// https://<host>:8000 API URL as defaults.
+func newBootstrapManager(cfg config.Config, client *api.Client, salt *api.SaltClient, registry *formula.Registry, sshPassword string) (*bootstrap.Manager, error) {
+	host := hostFromURL(cfg.Host)
 	if host == "" {
 		return nil, fmt.Errorf("Proxmox host is not configured")
 	}
-	user := m.cfg.Bootstrap.SSHUser
+	user := cfg.Bootstrap.SSHUser
 	if user == "" {
 		user = "root"
 	}
-	key := m.cfg.Bootstrap.SSHKey
+	key := cfg.Bootstrap.SSHKey
 	if key == "" {
-		key = m.cfg.Globals.SSHKey
+		key = cfg.Globals.SSHKey
 	}
-	runner, err := bootstrap.NewSSHRunner(host, user, key, m.sshPassword)
+	runner, err := bootstrap.NewSSHRunner(host, user, key, sshPassword)
 	if err != nil {
 		return nil, err
 	}
-	masterID := m.cfg.Bootstrap.SaltMasterID
+	resolved := cfg.ResolveSaltAPI()
+	masterID := resolved.MasterID
 	if masterID == "" {
 		masterID = "proxmox"
 	}
 	ip := resolveHostIP(host)
-	apiURL := m.cfg.Bootstrap.SaltAPIURL
+	apiURL := resolved.APIURL
 	if apiURL == "" {
 		apiURL = "https://" + ip + ":8000"
 	}
-	apiUser := m.cfg.Bootstrap.SaltAPIUser
-	if apiUser == "" {
-		apiUser = "saltapi"
-	}
-	return bootstrap.NewManager(runner, m.client, m.salt, m.registry, masterID, apiURL, apiUser, m.cfg.Salt.Password, ip)
+	apiUser := resolved.APIUser
+	return bootstrap.NewManager(runner, client, salt, registry, masterID, apiURL, apiUser, cfg.Salt.Password, ip)
 }
 
 func (m BootstrapModel) loadCmd() tea.Cmd {
@@ -205,7 +215,7 @@ func (m BootstrapModel) Update(msg tea.Msg) (BootstrapModel, tea.Cmd) {
 func (m BootstrapModel) handleKey(msg tea.KeyMsg) (BootstrapModel, tea.Cmd) {
 	if m.confirm {
 		switch msg.String() {
-		case "y", "Y", "enter":
+		case "y", "Y":
 			ids := append([]string(nil), m.confirmIDs...)
 			m.confirm = false
 			m.confirmIDs = nil
@@ -281,26 +291,37 @@ func (m BootstrapModel) recordApplicaton(msg bootstrapApplyDoneMsg) {
 	if msg.runID != 0 {
 		_ = m.database.UpdateBootstrapRun(msg.runID, "success", strings.Join(msg.run.Log, "\n"), "")
 	}
-	masterID := m.cfg.Bootstrap.SaltMasterID
+	resolved := m.cfg.ResolveSaltAPI()
+	masterID := resolved.MasterID
 	if masterID == "" {
 		masterID = "proxmox"
 	}
-	apiURL := m.cfg.Bootstrap.SaltAPIURL
+	apiURL := resolved.APIURL
 	if apiURL == "" && m.plan != nil {
 		apiURL = "https://" + m.plan.Host + ":8000"
 	}
 	_ = m.database.SavePlatformProfile(db.PlatformProfile{
 		Host: msg.run.Plan.Host, SaltMasterID: masterID, SaltAPIURL: apiURL,
-		SaltAPIUser: m.cfg.Bootstrap.SaltAPIUser, SaltVersion: "3008.x",
+		SaltAPIUser: resolved.APIUser, SaltVersion: "3008.x",
 		Status: "ready", DetailsJSON: string(planJSON), LastChecked: time.Now(),
 	})
-	for _, state := range msg.run.Applied {
+	applied := msg.run.AppliedTargets
+	if len(applied) == 0 {
+		for _, state := range msg.run.Applied {
+			applied = append(applied, bootstrap.AppliedState{State: state, Target: masterID})
+		}
+	}
+	for _, row := range applied {
 		for _, f := range m.registry.List() {
-			if f.StateName() != state {
+			if f.StateName() != row.State {
 				continue
 			}
+			target := row.Target
+			if target == "" {
+				target = masterID
+			}
 			_ = m.database.SaveFormulaInstallation(db.FormulaInstallation{
-				FormulaID: f.ID, Target: masterID, State: state, Version: f.Version,
+				FormulaID: f.ID, Target: target, State: row.State, Version: f.Version,
 				Status: "applied", AppliedAt: time.Now(),
 			})
 		}
@@ -338,7 +359,7 @@ func (m BootstrapModel) currentFormula() (formula.Formula, bool) {
 
 func (m BootstrapModel) View() string {
 	var sb strings.Builder
-	sb.WriteString(styleTitle.Render("⚡ argus") + styleDim.Render(" › ") + styleBold.Render("bootstrap") + "\n\n")
+	sb.WriteString(renderHeader("platform") + "\n\n")
 
 	if m.loading {
 		sb.WriteString("  " + m.spinner.View() + " inspecting platform...\n")
@@ -370,7 +391,7 @@ func (m BootstrapModel) View() string {
 		sb.WriteString(styleDim.Render("  no formulas match this filter") + "\n")
 	} else {
 		hdr := fmt.Sprintf("  %-3s %-18s %-12s %-10s  %s", "", "ID", "CATEGORY", "STATUS", "DETAIL")
-		sb.WriteString(styleDim.Render(hdr) + "\n")
+		sb.WriteString(styleSubtle.Render(hdr) + "\n")
 		for i, f := range fs {
 			mark := " "
 			if m.selected[f.ID] {
@@ -401,7 +422,7 @@ func (m BootstrapModel) View() string {
 	if m.confirm {
 		sb.WriteString(styleBold.Render("  Apply "+fmt.Sprintf("%d formula(s)", len(m.confirmIDs))+"?") +
 			styleDim.Render("  "+strings.Join(m.confirmIDs, ", ")) + "\n")
-		sb.WriteString(styleHelp.Render("  y/enter confirm  n/esc cancel") + "\n")
+		sb.WriteString(styleHelp.Render("  y confirm  n/esc cancel") + "\n")
 	} else if m.applying {
 		sb.WriteString("  " + m.spinner.View() + " applying states...\n")
 	} else {
@@ -433,4 +454,8 @@ func resolveHostIP(host string) string {
 		return ips[0]
 	}
 	return host
+}
+
+func (m BootstrapModel) capturesKeys() bool {
+	return m.confirm || m.applying
 }

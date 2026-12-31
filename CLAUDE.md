@@ -63,7 +63,7 @@ Bubble Tea TUI for managing a Proxmox homelab. Integrates Proxmox, Salt, Nomad, 
 14. `Alerts` — alert routing rules (CrowdSec/Wazuh events → webhooks)
 15. `Lifecycle` — VM lifecycle policies (stop/snapshot long-running tagged VMs)
 16. `Settings` — DB-backed configurable thresholds and timeouts
-17. `Keys` — OS keychain credential manager
+17. `Keys` — OS keychain credential manager + VM cloud-init SSH key section (generate/import/clear the key injected into new VMs)
 
 Scheduled maintenance runs and due schedules are fired by a once-a-minute
 scheduler tick in `ui/app.go` (`schedulerTickCmd` → `runDueSchedulesCmd`),
@@ -81,7 +81,8 @@ independent of which screen is open.
 - `wiring/` — builds the `argus_services` pillar and applies `services.wiring`: DNS records, Traefik dynamic routes, static config, and ACME resolver. Used automatically by the service registry and after Salt profile apply.
 - `api/nomad.go` — `NomadClient` with `X-Nomad-Token` (optional ACL). `Jobs` (GET /jobs?meta=true with summaries), `JobAllocations`, `StopJob` (DELETE /job/{id}). `NomadJob.Totals()` sums running/failed/lost across task groups.
 - `api/plex.go` — `PlexClient` (X-Plex-Token auth): `ServerInfo`, `Libraries`, `Sessions`, `Ping`, `AddLibrary`, `FetchAll`. `ServarrClient` (X-Api-Key auth): `SystemStatus`, `Health`, `Queue`, `Ping`, `FetchStatus`. `MediaServices` catalog (12 services).
-- `api/truenas.go` — `TrueNASClient`: pools, datasets, alerts, services, `FetchAll` (combined status). Dataset `Name` is the ZFS path (e.g. `tank/media`); mount path = `/mnt/` + Name.
+- `api/truenas.go` — `TrueNASClient`: pools, datasets, alerts, services, `FetchAll` (combined status), management (`CreateDataset`/`DeleteDataset`, `StartService`/`StopService`/`RestartService`, `NFSShares`/`CreateNFSShare`/`DeleteNFSShare`) and `Host()` for NFS mount devices. Two API generations, one code path: REST v2.0 (`/api/v2.0`, Bearer token) on TrueNAS ≤25.10, JSON-RPC 2.0 over WebSocket (`/api/current`, `auth.login_with_api_key`) on 26.0+ — `NewTrueNASClient` probes `GET /api/v2.0/system/info` and flips to WebSocket when that answer is 404/5xx, then `get()`/`write()` translate the internal REST-style paths into `pool.query`, `pool.dataset.query`, `alert.list`, `service.query`, `sharing.nfs.query|create|delete`, `service.start|stop|restart`. 26+ removed `system_ready` from `system.info`, so `SystemInfo` fills it from `system.ready`; without that the TUI badge and `truenas_status` call a healthy NAS "not ready". Reconnects reuse the configured `insecure` value (`dialWS(c.insecure)`). Dataset `Name` is the ZFS path (e.g. `tank/media`); mount path = `/mnt/` + Name.
+- `truenas_cli.go` — `argus truenas` (registered in `main.go`): `status`, `datasets`, `services`, `start|stop|restart <service>`, `nfs-list`, `nfs-create <path> <network>`, `nfs-delete <id>`, `ds-create <name> [type]`, `ds-delete <name>`. One 120 s context for the whole invocation; `fail()` prints `truenas <op>: <err>` and exits 1, argument errors exit 2. User docs: `docs/truenas.md`.
 - `api/homeassistant.go` — `HAClient` (Bearer token auth): `Ping`, `Version`, `States`, `GetState`, `CallService`. `CallService` accepts optional `extraData map[string]any` for service parameters like brightness, color_temp.
 - `api/hermes.go` — `HermesClient` (optional Bearer token): `Ping`, `Status` (returns `HermesStatus{Online, Version, GatewayURL}`). Health endpoint tries `/health` first, falls back to `/`. MCP tool: `hermes_status`.
 - `api/loki.go` — `LokiClient` (optional Bearer token): `QueryRange(ctx, query, start, end, limit)`, `Labels`. Returns `[]LokiEntry{Timestamp, Labels, Line}`. Checks `result.status` in body in addition to HTTP status (some gateways return HTTP 200 with `status:"error"`).
@@ -94,6 +95,8 @@ independent of which screen is open.
 - `ui/plex.go` — `PlexModel` with 4 tabs: Status (active sessions), Libraries (TrueNAS auto-configure), Services (Servarr checklist), Provision (VM deployment instructions).
 - `ui/maintenance.go` — `MaintenanceModel` with tabs: Runs, Schedules, Configure wizard. HA-aware: migrates VMs off node before reboot. Order: non-master nodes first, master last. Configurable via K/J to reorder, 1-5 to toggle task flags.
 - `ui/settings.go` — `SettingsModel` for editing `app_settings` DB keys (Wazuh thresholds, scan timeout, ban lookback, health check timeout).
+- `ui/credentials.go` — Keys screen coordinator over three sections (Global credentials / Per-node SSH / VM cloud-init). Shared text-input and delete-confirmation state lives here and dispatches into the section handlers. One dialog answers every delete, so `armDeleteConfirm` resets `confirmVMKey` whenever a keychain/DB row is armed, and cancelling clears it — a cancelled rotate can otherwise run in place of the row the operator picked.
+- `ui/credentials_vm_key.go` — VM cloud-init key section: `g` generate, `i`/`enter` paste, `d` clear (rotate/clear ask first), all work in async commands reporting `vmKeySavedMsg`. `App.Update` handles that message before screen delegation so `a.cfg`/`a.defaults` never go stale for the next provisioning form. `d` clears only `[defaults] ci_ssh_key`; it never deletes private key files or `[globals] ssh_key`.
 - `ui/security.go` — CrowdSec + Wazuh + port scan. Cross-references `service_hosts` with Wazuh agents (Managed column). Scan findings update `discovered_ports` in DB. Configurable thresholds from `AppSettings`.
 - `ui/services.go` — thin coordinator (454 lines): struct, `NewServicesModel`, `Update` delegator, `handleKey`, `View`, `renderTabBar`, `lazyLoadTab`. Each tab is its own file.
 - `ui/services_svc.go` — Services tab: health checks, service registry, provision/register dialogs, automatic Salt wiring on add/delete (`w` forces a refresh).
@@ -106,6 +109,7 @@ independent of which screen is open.
 - `formula/` — built-in catalog (`base`, `salt-minion`, `docker`, `node-exporter`, `technitium`, `traefik`, `uptime-kuma`) plus integration entries; dependency resolution and state naming.
 - `db/db.go` — SQLite WAL mode. Migrations run as sequential `CREATE TABLE IF NOT EXISTS` / `ALTER` blocks at open (not strictly version-ordered in source); the destructive v16 certificates rebuild is guarded by `PRAGMA user_version`. Tables: `cloud_init_profiles`, `salt_profiles` (+ v17 `pillar_yaml` column), `provisioned_vms`, `salt_apply_events`, `nomad_job_snapshots`, `nomad_job_events`, `services`, `service_health_checks`, `certificates`, `dns_records_cache`, `vm_resize_events`, `pxe_profiles`, `pxe_groups`, `pxe_boot_events`, `security_events`, `service_hosts`, `node_ssh_credentials`, `scan_results`, `app_settings`, `node_metrics_history`, `service_uptime_events`, `runbooks`, `runbook_runs`, `alert_routes`, `vm_lifecycle_policies`, `maintenance_schedules`, `maintenance_runs`, `maintenance_run_steps`, `cluster_pillar` (v17: key, value, source, updated_at), `platform_profiles`, `formula_installations`, `bootstrap_runs` (v18).
 - `keyring/` — OS keychain (macOS Keychain, Linux Secret Service, Windows Credential Manager) via `github.com/zalando/go-keyring`. Keys: `proxmox_secret`, `proxmox_password`, `salt_password`, `nomad_token`, `ssh_password`, `wazuh_password`, `crowdsec_api_key`, `matchbox_token`, `technitium_token`, `prometheus_token`, `anthropic_api_key`, `truenas_api_key`, `plex_token`, `homeassistant_token`, `loki_token`, `hermes_api_key`.
+- `sshkey/` — cloud-init SSH key primitives: `DefaultPrivateKeyPath` (`~/.ssh/argus_ed25519`), `Generate`/`Ensure` (Ed25519, temp-file+rename, directory `0700`, private `0600`, public `0644`; `Ensure` reuses only a pair whose private half matches the `.pub`), `NormalizePublicKeys` (line-strict authorized-keys parse, canonical `ssh.MarshalAuthorizedKey` output, rejects prose/comments/private PEM), `Fingerprint`. Only public material leaves this package.
 - `cmd/mcp-server/` — MCP stdio server exposing all integrations as tools for Claude/Hermes agents. Build separately with `go build ./cmd/mcp-server/`. Register with `claude mcp add argus -- /path/to/argus-mcp-server`.
 
 **Sub-model pattern:** Each screen model has `Update(msg tea.Msg) (ConcreteType, tea.Cmd)` — returns its own type so `App` can reassign struct fields directly. Navigation is emitted as a `tea.Cmd` returning a typed message.
@@ -141,7 +145,7 @@ transaction so it runs exactly once.
 
 **Proxmox:** All responses wrapped `{"data": ...}`. Guest `cpu` field is fraction of total host CPUs; display as `cpu * 100 / CPUs`. Actions: POST `/nodes/{node}/{type}/{vmid}/status/{action}`. Snapshots: GET/POST/DELETE `/nodes/{node}/{type}/{vmid}/snapshot`. HAResources: GET `/cluster/ha/resources`. APT update: POST `/nodes/{node}/apt/update` → returns UPID; poll `/nodes/{node}/tasks/{upid}/status`. Reboot: POST `/nodes/{node}/status` command=reboot.
 
-**Salt:** `eauth` defaults to `"pam"`. `GET /minions` returns cached grains (offline minions included). Ping result is best-effort — missing from ping result = offline. `ApplyState` with state=`"highstate"` runs highstate. `JobResult` polls for completion: returns `(done, success bool, failedStates []string, err error)`.
+**Salt:** `eauth` defaults to `"pam"`. `GET /minions` returns cached grains (offline minions included). Ping result is best-effort — missing from ping result = offline. Highstate is `state.apply` with **no** positional arg, so `ApplyState`/`ApplyStateWithPillar` take an empty `state`; newer Salt reads a literal `"highstate"` argument as an SLS name and fails, which is why `salt_apply_highstate` passes `""`. `JobResult` polls for completion: returns `(done, success bool, failedStates []string, err error)`.
 
 **Nomad:** No auth needed if ACLs disabled (common in homelab). `CreateTime` in allocations is nanoseconds since epoch — divide by `1e9` for seconds. `StopJob` is a soft stop (allows drain); job can be restarted by re-submitting the job spec.
 
@@ -149,7 +153,7 @@ transaction so it runs exactly once.
 
 **Servarr (*arr apps):** Auth via `X-Api-Key` header. Shared API shape: `/api/v3/system/status`, `/api/v3/health`, `/api/v3/queue`. Works for Sonarr v3/v4, Radarr v3/v4, Lidarr, Readarr, Prowlarr, Bazarr (uses `/api/v1`), Overseerr, Tautulli (uses own API — health/queue endpoints may differ). `FetchStatus` runs all three calls concurrently in the MCP server.
 
-**TrueNAS:** REST v2, Bearer token auth. Datasets have `Name` (ZFS path, e.g. `tank/media`) — mount path is `/mnt/` + Name. Pools have `name`, `status`, `healthy`, `size`, `used`.
+**TrueNAS:** one client, two API generations (see `docs/truenas.md`): REST v2.0 with `Authorization: Bearer <api_key>` on ≤25.10, JSON-RPC 2.0 over WebSocket at `/api/current` on 26.0/27.x. `system.info` still carries `hostname`, `version`, `uptime_seconds`; `system_ready` is gone there and lives in `system.ready`. On `sharing.nfs.query`, `security` is a list — empty on the share the UI created, `["SYS"]` on the ones argus creates — and there is no `alldirs` field. `pool.dataset.query` **nests children inside the parent row** unless `extra={"flat":true}`, so `Datasets` must ask for flat rows: `ui/plex.go` picks media roots by name and `ui/orchestrate.go` writes one pillar `storage` entry per row, both building `/mnt/<name>` — `name` is the full ZFS path (`PhoenixNest/Media`), matching the real `mountpoint`. `Datasets` keeps the pool root and one level below it. Datasets have `Name` (ZFS path, e.g. `tank/media`) — mount path is `/mnt/` + Name. Pools have `name`, `status`, `healthy`, `size`, `used`.
 
 **Home Assistant:** REST API, Bearer token auth (`Authorization: Bearer <token>`). `/api/` → ping. `/api/config` → version (`version` field). `/api/states` → all entities. `/api/states/<entity_id>` → single entity. `/api/services/<domain>/<service>` → call service (POST with JSON body including `entity_id` and optional service_data fields).
 
@@ -183,11 +187,22 @@ claude mcp add argus -- /path/to/argus-mcp-server
 
 Credentials are loaded from config.toml first, then overlaid from the OS keychain (same keys as the TUI).
 
+`proxmox_clone_vm` resolves the cloud-init key from `ci_ssh_keys` and then
+`[defaults].ci_ssh_key`, validating both *before* `nextid`/`clone`: an incomplete
+request fails instead of creating an unreachable VM.
+
 ## Configuration
 
 Copy `config.toml.example` to `~/.config/argus/config.toml`, or just run `argus` — with no working Proxmox config it shows a first-run setup screen (`ui/setup.go`) that tests the connection, writes a minimal config, and stores the password in the OS keychain (`proxmox_password`). On success, the app launches straight into Orch → Bootstrap (guided setup, wired in `main.go`/`ui/app.go` via `NewApp`'s `guidedSetup` flag) so the rest of the homelab gets walked through in the same sitting instead of a second manual pass. All sections beyond the Proxmox connection are optional; the orchestrator introspects the cluster at runtime. `ARGUS_CONFIG` env var overrides the config file path. Upgrading from ratataskr: config, database, and Keychain entries are migrated forward automatically from `~/.config/ratataskr/` and the legacy `"ratataskr"` Keychain service on first run.
 
+Every new QEMU VM needs an SSH public key. The setup screen's optional "SSH
+key" field takes an authorized-keys line; leaving it blank generates
+`~/.ssh/argus_ed25519` before the connection test and stores the public half in
+`[defaults] ci_ssh_key` (`config.SaveProxmoxSetup` also records the private path
+in `[globals] ssh_key`). Private key material is never written to the TOML file.
+
 - Proxmox auth: either API token (`token_id`/`secret`; Datacenter → Permissions → API Tokens, needs `VM.PowerMgmt` + `VM.Monitor` on `/vms/*`) or ticket auth (`username`/`password`, e.g. `root@pam`).
+- VM SSH key: `[defaults] ci_ssh_key` is injected into every new QEMU VM through Proxmox cloud-init. Keys → "VM cloud-init" generates (`g`), imports (`i`) or clears (`d`) it; generation writes an Ed25519 pair to `~/.ssh/argus_ed25519` (`0600`, directory `0700`) and records that path in `[globals] ssh_key` **only when it is empty or already the managed pair** — an operator key living there is the node SSH / bootstrap key and is never repointed, so `vmKeyManagedPath` recognises the managed pair by its public half instead. Provisioning — TUI form, batches, profiles and MCP — resolves field value → `[defaults].ci_ssh_key` and refuses to clone when neither yields a valid key. Existing VMs are never modified.
 - Salt API: requires `salt-api` with CherryPy. User needs `test.ping`, `state.apply`, `grains.item` on `*`.
 - Nomad: default port 4646, no TLS in dev; ACL token optional.
 - Plex token: visit https://support.plex.tv/articles/204059436 or use Plex Web developer tools. Store in Keychain via Keys screen (key: `plex_token`).
@@ -207,15 +222,18 @@ Key test files:
 - `api/scan_test.go` — port scanner tests
 - `db/db_test.go` — migration, CRUD, and settings tests
 - `api/client_test.go` — Proxmox ticket + token auth tests (httptest server)
-- `config/config_test.go` — config load, env override, ApplyGlobals, SaveProxmoxSetup tests (isolated from the real config file via `ARGUS_CONFIG` in `TestMain`)
+- `config/config_test.go` — config load, env override, ApplyGlobals, SaveProxmoxSetup incl. `[defaults] ci_ssh_key` round-trip and "no private key material in the TOML file" (isolated from the real config file via `ARGUS_CONFIG` in `TestMain`)
 - `ui/services_test.go` — serviceSlug, lazyLoadTab guard tests
-- `ui/setup_test.go` — first-run setup model tests
+- `ui/setup_test.go` — first-run setup model tests incl. the optional SSH public key field (blank generates a pair, pasted key writes no private pair, malformed key fails before connecting)
 - `ui/detail_test.go` — snapDeleting/acting flag independence tests
 - `ui/app_test.go` — tab capture, confirmation bypass, help overlay, provision input
 - `ui/ssh_test.go` — password-not-in-argv and host-key policy tests
 - `ui/styles_test.go` — terminal escape/control-character sanitization
 - `api/stepca_test.go` — step-ca root fingerprint pinning
 - `cmd/metrics-server/main_test.go` — scrape target formatting
-- `cmd/mcp-server/main_test.go` — helper functions and tool catalogue tests
+- `cmd/mcp-server/main_test.go` — helper functions, tool catalogue, and `proxmox_clone_vm` SSH key resolution incl. "refuses before any Proxmox request" (httptest server)
 - `bootstrap/bootstrap_test.go` — Salt install script, formula files, SSH argv
 - `formula/formula_test.go` — registry validation, dependency order, state names
+- `sshkey/sshkey_test.go` — keypair generation modes, private/public pair match, `Ensure` reuse, authorized-keys normalization accept/reject table, fingerprints
+- `ui/credentials_test.go` — VM cloud-init key generate/import/clear, confirmations, section cycling, `vmKeySavedMsg` propagation to `App.defaults`, left-aligned rendering
+- `ui/provision_test.go` — cloud-init SSH key precedence, key propagation to every VM in a batch, refusal without a valid key, profile key fallback

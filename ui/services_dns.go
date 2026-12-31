@@ -7,7 +7,6 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"github.com/alytaphoenix/argus/api"
 )
@@ -165,7 +164,7 @@ func (m ServicesModel) updateDNS(msg tea.Msg) (ServicesModel, tea.Cmd, bool) {
 func (m ServicesModel) handleDNSTab(key string) (ServicesModel, tea.Cmd) {
 	if m.dnsConfirmDelete {
 		switch key {
-		case "y", "Y", "enter":
+		case "y", "Y":
 			m.dnsConfirmDelete = false
 			rec, zone := m.dnsPendingRecord, m.dnsPendingZone
 			return m, m.deleteDNSCmd(rec, zone)
@@ -278,13 +277,13 @@ func (m ServicesModel) viewDNS(height int) string {
 		caLine := "  step-ca: "
 		switch m.caStatus {
 		case "ok":
-			caLine += lipgloss.NewStyle().Foreground(colorGreen).Render("● online")
+			caLine += styleRunning.Render("● online")
 		case "not configured":
 			caLine += styleDim.Render("not configured")
 		case "":
 			caLine += styleDim.Render("checking…")
 		default:
-			caLine += lipgloss.NewStyle().Foreground(colorRed).Render(m.caStatus)
+			caLine += styleStopped.Render(m.caStatus)
 		}
 		b.WriteString(caLine + "\n")
 	}
@@ -356,7 +355,7 @@ func (m ServicesModel) viewDNS(height int) string {
 	}
 
 	if m.dnsConfirmDelete {
-		b.WriteString(styleError.Render(fmt.Sprintf("  Delete DNS record %q (%s)? [Y/n]", m.dnsPendingRecord.Name, m.dnsPendingRecord.Type)) + "\n")
+		b.WriteString(styleError.Render(fmt.Sprintf("  Delete DNS record %q (%s)? [y/N]", m.dnsPendingRecord.Name, m.dnsPendingRecord.Type)) + "\n")
 	}
 	return b.String()
 }

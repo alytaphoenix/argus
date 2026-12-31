@@ -54,7 +54,15 @@ type Job struct {
 	StartTime string
 }
 
+// NewSaltClient builds a Salt client for the given config. Login is LAZY:
+// the first request authenticates (and re-authenticates on token expiry),
+// so constructing a client never fails because salt-api is temporarily
+// down — screens can show "unreachable, retry" instead of "not configured".
+// The only construction error is a missing URL.
 func NewSaltClient(cfg config.SaltConfig) (*SaltClient, error) {
+	if strings.TrimSpace(cfg.URL) == "" {
+		return nil, fmt.Errorf("salt url is empty")
+	}
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: cfg.Insecure}, //nolint:gosec
 	}
@@ -62,19 +70,28 @@ func NewSaltClient(cfg config.SaltConfig) (*SaltClient, error) {
 	if eauth == "" {
 		eauth = "pam"
 	}
-	c := &SaltClient{
+	return &SaltClient{
 		base:     strings.TrimRight(cfg.URL, "/"),
 		username: cfg.Username,
 		password: cfg.Password,
 		eauth:    eauth,
 		http:     &http.Client{Transport: transport, Timeout: 30 * time.Second},
+	}, nil
+}
+
+// URL returns the salt-api base URL this client talks to (for display in
+// error messages and setup flows).
+func (c *SaltClient) URL() string { return c.base }
+
+// Check verifies connectivity and credentials with one cheap round-trip
+// (login + minion grains fetch). Used by the guided Salt setup to test
+// before saving.
+func (c *SaltClient) Check(ctx context.Context) error {
+	if _, err := c.ensureToken(ctx); err != nil {
+		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := c.login(ctx); err != nil {
-		return nil, fmt.Errorf("login: %w", err)
-	}
-	return c, nil
+	_, err := c.saltGet(ctx, "/minions")
+	return err
 }
 
 // ensureToken re-logs-in when the cached token is missing or near expiry.
@@ -398,6 +415,27 @@ func (c *SaltClient) RunCmd(ctx context.Context, target, command string) (string
 	return strings.Join(parts, "\n"), nil
 }
 
+// PingMinion reports whether a single minion answers test.ping. Used by the
+// service-wiring preflight to verify the Salt master is actually online
+// before auto-configuring DNS/certs.
+func (c *SaltClient) PingMinion(ctx context.Context, target string) (bool, error) {
+	raw, err := c.saltRun(ctx, map[string]interface{}{
+		"client":  "local",
+		"tgt":     target,
+		"fun":     "test.ping",
+		"timeout": 3,
+	})
+	if err != nil {
+		return false, err
+	}
+	var result map[string]bool
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return false, nil
+	}
+	return result[target], nil
+}
+
+// JobsForMinion fetches recent jobs for a minion.
 func (c *SaltClient) JobsForMinion(ctx context.Context, minionID string) ([]Job, error) {
 	jobs, err := c.Jobs(ctx)
 	if err != nil {

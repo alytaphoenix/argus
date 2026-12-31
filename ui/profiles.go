@@ -160,7 +160,7 @@ func (m ProfilesModel) Update(msg tea.Msg) (ProfilesModel, tea.Cmd) {
 	case tea.KeyMsg:
 		if m.confirmDelete {
 			switch msg.String() {
-			case "y", "Y", "enter":
+			case "y", "Y":
 				return m.deleteConfirmed()
 			default:
 				m.confirmDelete = false
@@ -359,9 +359,7 @@ func (m ProfilesModel) deleteConfirmed() (ProfilesModel, tea.Cmd) {
 func (m ProfilesModel) View() string {
 	var sb strings.Builder
 
-	sb.WriteString(styleTitle.Render("⚡ argus") +
-		styleDim.Render(" › ") +
-		styleBold.Render("profiles & history") + "\n\n")
+	sb.WriteString(renderHeader("profiles & history") + "\n\n")
 
 	// Sub-tabs
 	tabs := []string{"Cloud-init", "Salt", "History", "Salt Events", "Nomad Events"}
@@ -400,7 +398,7 @@ func (m ProfilesModel) View() string {
 		if m.confirmDeleteTab == profTabSalt {
 			noun = "salt profile"
 		}
-		sb.WriteString(styleError.Render(fmt.Sprintf("  Delete %s %q? [Y/n]", noun, m.confirmDeleteName)) + "\n\n")
+		sb.WriteString(styleError.Render(fmt.Sprintf("  Delete %s %q? [y/N]", noun, m.confirmDeleteName)) + "\n\n")
 	} else if m.err != nil {
 		sb.WriteString(styleError.Render("  error: "+m.err.Error()) + "\n\n")
 	} else if m.notice != "" {
@@ -437,11 +435,7 @@ func (m ProfilesModel) ciView() string {
 			truncate(p.CIIPConfig, 20),
 			vmStr,
 			p.UpdatedAt.Format(time.RFC3339)[:10])
-		if i == m.cursor {
-			sb.WriteString(styleSelected.Render(line) + "\n")
-		} else {
-			sb.WriteString(line + "\n")
-		}
+		writeRow(&sb, line, i == m.cursor)
 	}
 	return sb.String()
 }
@@ -465,11 +459,7 @@ func (m ProfilesModel) saltView() string {
 			truncate(p.Target, 25),
 			runStr,
 			truncate(p.States, 40))
-		if i == m.cursor {
-			sb.WriteString(styleSelected.Render(line) + "\n")
-		} else {
-			sb.WriteString(line + "\n")
-		}
+		writeRow(&sb, line, i == m.cursor)
 	}
 	return sb.String()
 }
@@ -504,11 +494,7 @@ func (m ProfilesModel) historyView() string {
 			truncate(statusStr, 12),
 			vm.ProvisionedAt.Format("2006-01-02 15:04"),
 		)
-		if i == m.cursor {
-			sb.WriteString(styleSelected.Render(line) + "\n")
-		} else {
-			sb.WriteString(line + "\n")
-		}
+		writeRow(&sb, line, i == m.cursor)
 	}
 	// detail panel for selected VM
 	if len(m.history) > 0 && m.cursor < len(m.history) {
@@ -565,11 +551,7 @@ func (m ProfilesModel) saltEventsView() string {
 			truncate(ev.States, 18),
 			truncate(profStr, 18),
 		)
-		if i == m.cursor {
-			sb.WriteString(styleSelected.Render(line) + "\n")
-		} else {
-			sb.WriteString(line + "\n")
-		}
+		writeRow(&sb, line, i == m.cursor)
 	}
 	// detail for selected event
 	if len(m.saltEvents) > 0 && m.cursor < len(m.saltEvents) {
@@ -610,11 +592,7 @@ func (m ProfilesModel) nomadEventsView() string {
 			truncate(ev.EventType, 16),
 			styleDim.Render(statusStr+counts),
 		)
-		if i == m.cursor {
-			sb.WriteString(styleSelected.Render(line) + "\n")
-		} else {
-			sb.WriteString(line + "\n")
-		}
+		writeRow(&sb, line, i == m.cursor)
 	}
 	return sb.String()
 }
@@ -647,4 +625,8 @@ func (m ProfilesModel) editView() string {
 	}
 	sb.WriteString("\n" + styleHelp.Render("  tab/↓ next  shift+tab/↑ prev  ctrl+s save  esc cancel") + "\n")
 	return sb.String()
+}
+
+func (m ProfilesModel) capturesKeys() bool {
+	return m.editing != editNone || m.confirmDelete
 }

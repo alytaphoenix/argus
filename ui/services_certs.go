@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 )
 
 // ── Certificates tab ──────────────────────────────────────────────────────────
@@ -46,16 +45,16 @@ func (m ServicesModel) viewCerts(height int) string {
 		var dot, daysStr string
 		switch {
 		case days < 0:
-			dot = lipgloss.NewStyle().Foreground(colorRed).Render("●")
-			daysStr = lipgloss.NewStyle().Foreground(colorRed).Render("EXPIRED")
+			dot = styleStopped.Render("●")
+			daysStr = styleStopped.Render("EXPIRED")
 		case days <= 7:
-			dot = lipgloss.NewStyle().Foreground(colorRed).Render("●")
-			daysStr = lipgloss.NewStyle().Foreground(colorRed).Render(fmt.Sprintf("%d days", days))
+			dot = styleStopped.Render("●")
+			daysStr = styleStopped.Render(fmt.Sprintf("%d days", days))
 		case days <= 30:
-			dot = lipgloss.NewStyle().Foreground(colorYellow).Render("●")
-			daysStr = lipgloss.NewStyle().Foreground(colorYellow).Render(fmt.Sprintf("%d days", days))
+			dot = stylePaused.Render("●")
+			daysStr = stylePaused.Render(fmt.Sprintf("%d days", days))
 		default:
-			dot = lipgloss.NewStyle().Foreground(colorGreen).Render("●")
+			dot = styleRunning.Render("●")
 			daysStr = styleDim.Render(fmt.Sprintf("%d days", days))
 		}
 

@@ -10,10 +10,10 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"github.com/alytaphoenix/argus/api"
 	"github.com/alytaphoenix/argus/db"
+	"github.com/alytaphoenix/argus/maintenance"
 )
 
 // ── Tabs ──────────────────────────────────────────────────────────────────────
@@ -68,7 +68,7 @@ type MaintenanceModel struct {
 
 	// Confirm dialog — shared by any destructive/high-blast-radius action in
 	// this screen (schedule delete, run-now). confirmCmd is executed on
-	// confirm (y/enter) and discarded on cancel (n/esc).
+	// confirm (y only) and discarded on cancel (any other key).
 	confirmText string
 	confirmCmd  tea.Cmd
 
@@ -95,8 +95,7 @@ type MaintenanceModel struct {
 }
 
 func NewMaintenanceModel(proxmoxClient *api.Client, saltClient *api.SaltClient, database *db.DB) MaintenanceModel {
-	sp := spinner.New()
-	sp.Spinner = spinner.Dot
+	sp := newSpinner()
 
 	nameTI := textinput.New()
 	nameTI.Placeholder = "maintenance name (e.g. Weekly Cluster Update)"
@@ -251,278 +250,8 @@ func (m MaintenanceModel) executeRunCmd(runID int64, nodeOrder []string, taskFla
 	salt := m.saltClient
 	database := m.database
 	return func() tea.Msg {
-		return runMaintenance(proxmox, salt, database, runID, nodeOrder, taskFlags, haAware)
+		return maintenance.Run(proxmox, salt, database, runID, nodeOrder, taskFlags, haAware)
 	}
-}
-
-// sleepCtx sleeps for d or until ctx is cancelled, whichever comes first.
-func sleepCtx(ctx context.Context, d time.Duration) {
-	select {
-	case <-ctx.Done():
-	case <-time.After(d):
-	}
-}
-
-// waitForEvacuation polls HA resources until none remain on node (or timeout).
-func waitForEvacuation(ctx context.Context, proxmox *api.Client, node string, timeout time.Duration) (int, error) {
-	deadline := time.Now().Add(timeout)
-	remaining := 0
-	for {
-		ha, err := proxmox.HAResources(ctx)
-		if err == nil {
-			remaining = 0
-			for _, r := range ha {
-				if r.Node == node && r.State != "stopped" {
-					remaining++
-				}
-			}
-			if remaining == 0 {
-				return 0, nil
-			}
-		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			return remaining, fmt.Errorf("%d HA resource(s) still on %s after %s", remaining, node, timeout)
-		}
-		sleepCtx(ctx, 10*time.Second)
-	}
-}
-
-// waitForSaltJob polls a Salt async job until it returns (or timeout).
-func waitForSaltJob(ctx context.Context, salt *api.SaltClient, jid string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		done, success, failed, err := salt.JobResult(ctx, jid)
-		if err == nil && done {
-			if !success {
-				return fmt.Errorf("failed states: %s", strings.Join(failed, ", "))
-			}
-			return nil
-		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			return fmt.Errorf("job %s did not complete within %s", jid, timeout)
-		}
-		sleepCtx(ctx, 5*time.Second)
-	}
-}
-
-// waitForNodeOnline polls the cluster until node reports online status (or timeout).
-func waitForNodeOnline(ctx context.Context, proxmox *api.Client, node string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		nodes, err := proxmox.Nodes(ctx)
-		if err == nil {
-			for _, n := range nodes {
-				if n.Name == node && n.Status == "online" {
-					return nil
-				}
-			}
-		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			return fmt.Errorf("node %s not back online within %s", node, timeout)
-		}
-		sleepCtx(ctx, 10*time.Second)
-	}
-}
-
-// runMaintenance executes a maintenance run synchronously. It is shared by the
-// Maintenance screen and the app-level scheduler. Steps wait for completion
-// before advancing: evacuation is polled until VMs have moved, Salt updates are
-// polled until the job returns, and reboots are polled until the node is back
-// online. A failed step skips the remaining steps for that node and marks the
-// whole run failed.
-func runMaintenance(proxmox *api.Client, salt *api.SaltClient, database *db.DB,
-	runID int64, nodeOrder []string, taskFlags db.MaintenanceTaskFlags, haAware bool) tea.Msg {
-
-	if database == nil {
-		return maintRunDoneMsg{runID: runID, err: fmt.Errorf("no database")}
-	}
-	if err := database.StartMaintenanceRun(runID); err != nil {
-		return maintRunDoneMsg{runID: runID, err: err}
-	}
-
-	rebootWait := time.Duration(database.LoadAppSettings().MaintenanceRebootWaitS) * time.Second
-	if rebootWait <= 0 {
-		rebootWait = 30 * time.Second
-	}
-
-	// Build ordered step list
-	var steps []db.MaintenanceRunStep
-	for _, node := range nodeOrder {
-		if haAware {
-			steps = append(steps, db.MaintenanceRunStep{RunID: runID, Node: node, Task: "evacuate", Status: "pending"})
-		}
-		if taskFlags.OSUpdates || taskFlags.PkgUpdates {
-			steps = append(steps, db.MaintenanceRunStep{RunID: runID, Node: node, Task: "os_update", Status: "pending"})
-		}
-		if taskFlags.ProxmoxUpgrade {
-			steps = append(steps, db.MaintenanceRunStep{RunID: runID, Node: node, Task: "proxmox_upgrade", Status: "pending"})
-		}
-		if taskFlags.Reboot {
-			steps = append(steps, db.MaintenanceRunStep{RunID: runID, Node: node, Task: "reboot", Status: "pending"})
-		}
-		if haAware {
-			steps = append(steps, db.MaintenanceRunStep{RunID: runID, Node: node, Task: "unevacuate", Status: "pending"})
-		}
-	}
-
-	if err := database.CreateMaintenanceSteps(runID, steps); err != nil {
-		now := time.Now()
-		_ = database.UpdateMaintenanceRunStatus(runID, "failed", &now)
-		return maintRunDoneMsg{runID: runID, err: err}
-	}
-
-	// Reload steps with IDs
-	steps, err := database.MaintenanceRunSteps(runID)
-	if err != nil {
-		return maintRunDoneMsg{runID: runID, err: err}
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Hour)
-	defer cancel()
-
-	anyFailed := false
-	skipNode := "" // node whose remaining steps are skipped after a failure
-
-	for _, step := range steps {
-		if step.Node == skipNode {
-			_ = database.UpdateMaintenanceStep(step.ID, "skipped", "skipped after earlier failure on this node")
-			continue
-		}
-		skipNode = ""
-		_ = database.UpdateMaintenanceStep(step.ID, "running", "")
-
-		var output string
-		var stepErr error
-
-		switch step.Task {
-		case "evacuate":
-			if proxmox != nil {
-				ha, _ := proxmox.HAResources(ctx)
-				onNode := 0
-				for _, r := range ha {
-					if r.Node == step.Node {
-						onNode++
-					}
-				}
-				errs := proxmox.MigrateHAResourcesOffNode(ctx, step.Node, ha)
-				if len(errs) > 0 {
-					stepErr = fmt.Errorf("evacuate: %d migration error(s): %v", len(errs), errs[0])
-				} else if onNode > 0 {
-					if _, err := waitForEvacuation(ctx, proxmox, step.Node, 15*time.Minute); err != nil {
-						stepErr = err
-					} else {
-						output = fmt.Sprintf("evacuated %d HA resource(s)", onNode)
-					}
-				} else {
-					output = "no HA resources on node"
-				}
-			} else {
-				output = "skipped (no Proxmox client)"
-			}
-
-		case "os_update":
-			// Try Salt first, fall back to Proxmox APT API
-			if salt != nil {
-				jid, err := salt.ApplyState(ctx, step.Node, "system.update")
-				if err != nil {
-					// Fall back to Proxmox APT
-					output = fmt.Sprintf("salt: %v; trying proxmox apt…", err)
-					if proxmox != nil {
-						upid, err := proxmox.NodeAPTUpdate(ctx, step.Node)
-						if err != nil {
-							stepErr = err
-						} else if upid != "" {
-							exit, _ := proxmox.WaitForTask(ctx, step.Node, upid)
-							output += fmt.Sprintf(" apt: %s", exit)
-							if exit != "OK" {
-								stepErr = fmt.Errorf("apt task: %s", exit)
-							}
-						}
-					}
-				} else if err := waitForSaltJob(ctx, salt, jid, 30*time.Minute); err != nil {
-					stepErr = fmt.Errorf("salt job %s: %w", jid, err)
-				} else {
-					output = "salt state.apply completed (jid=" + jid + ")"
-				}
-			} else if proxmox != nil {
-				upid, err := proxmox.NodeAPTUpdate(ctx, step.Node)
-				if err != nil {
-					stepErr = err
-				} else if upid != "" {
-					exit, _ := proxmox.WaitForTask(ctx, step.Node, upid)
-					output = "apt: " + exit
-					if exit != "OK" {
-						stepErr = fmt.Errorf("apt task: %s", exit)
-					}
-				} else {
-					output = "apt update triggered"
-				}
-			} else {
-				output = "skipped (no salt or proxmox client)"
-			}
-
-		case "proxmox_upgrade":
-			if proxmox != nil {
-				upid, err := proxmox.NodeAPTUpdate(ctx, step.Node)
-				if err != nil {
-					stepErr = err
-				} else if upid != "" {
-					exit, _ := proxmox.WaitForTask(ctx, step.Node, upid)
-					output = "pve-upgrade: " + exit
-					if exit != "OK" {
-						stepErr = fmt.Errorf("pve-upgrade task: %s", exit)
-					}
-				} else {
-					output = "proxmox upgrade triggered"
-				}
-			} else {
-				output = "skipped (no proxmox client)"
-			}
-
-		case "reboot":
-			if proxmox != nil {
-				if err := proxmox.NodeReboot(ctx, step.Node); err != nil {
-					stepErr = err
-				} else {
-					sleepCtx(ctx, rebootWait)
-					if err := waitForNodeOnline(ctx, proxmox, step.Node, 15*time.Minute); err != nil {
-						stepErr = err
-					} else {
-						output = "rebooted and back online"
-					}
-				}
-			} else {
-				output = "skipped (no proxmox client)"
-			}
-
-		case "unevacuate":
-			// HA resources migrate back automatically once the node is online.
-			output = "node available; HA resources will re-balance automatically"
-		}
-
-		status := "done"
-		if stepErr != nil {
-			status = "failed"
-			anyFailed = true
-			skipNode = step.Node
-			if output != "" {
-				output += "; "
-			}
-			output += stepErr.Error()
-		}
-		_ = database.UpdateMaintenanceStep(step.ID, status, output)
-	}
-
-	now := time.Now()
-	finalStatus := "done"
-	if anyFailed {
-		finalStatus = "failed"
-	}
-	_ = database.UpdateMaintenanceRunStatus(runID, finalStatus, &now)
-	if anyFailed {
-		return maintRunDoneMsg{runID: runID, err: fmt.Errorf("one or more steps failed — see run steps")}
-	}
-	return maintRunDoneMsg{runID: runID}
 }
 
 // ── Messages ──────────────────────────────────────────────────────────────────
@@ -599,10 +328,10 @@ func (m MaintenanceModel) Update(msg tea.Msg) (MaintenanceModel, tea.Cmd) {
 
 	case maintRunDoneMsg:
 		m.running = false
-		if msg.err != nil {
-			m.runNotice = "run #" + fmt.Sprint(msg.runID) + " failed: " + msg.err.Error()
+		if msg.Err != nil {
+			m.runNotice = "run #" + fmt.Sprint(msg.RunID) + " failed: " + msg.Err.Error()
 		} else {
-			m.runNotice = fmt.Sprintf("✓ run #%d completed", msg.runID)
+			m.runNotice = fmt.Sprintf("✓ run #%d completed", msg.RunID)
 		}
 		return m, m.loadRunsCmd()
 
@@ -653,12 +382,13 @@ func (m MaintenanceModel) handleKey(msg tea.KeyMsg) (MaintenanceModel, tea.Cmd) 
 	return m, nil
 }
 
-// handleConfirmKey resolves a pending confirm dialog. Enter and 'y' confirm
-// (matching the "[Y/n]" label shown in the dialog); any other key cancels —
-// consistent with every other confirm dialog in the app.
+// handleConfirmKey resolves a pending confirm dialog. Only an explicit
+// "y"/"Y" confirms (matching the "[y/N]" label shown in the dialog, see
+// confirmAnswer in confirm.go); enter and any other key cancel — consistent
+// with every other confirm dialog in the app.
 func (m MaintenanceModel) handleConfirmKey(key string) (MaintenanceModel, tea.Cmd) {
 	switch key {
-	case "y", "Y", "enter":
+	case "y", "Y":
 		cmd := m.confirmCmd
 		m.confirmText = ""
 		m.confirmCmd = nil
@@ -710,7 +440,7 @@ func (m MaintenanceModel) handleSchedulesTab(key string) (MaintenanceModel, tea.
 	case "d":
 		if m.schedCursor < len(m.schedules) {
 			s := m.schedules[m.schedCursor]
-			m.confirmText = fmt.Sprintf("Delete schedule %q? [Y/n]", s.Name)
+			m.confirmText = fmt.Sprintf("Delete schedule %q? [y/N]", s.Name)
 			m.confirmCmd = m.deleteScheduleCmd(s.ID)
 		}
 	case "r":
@@ -718,7 +448,7 @@ func (m MaintenanceModel) handleSchedulesTab(key string) (MaintenanceModel, tea.
 		// nodes, so it requires explicit confirmation before firing.
 		if m.schedCursor < len(m.schedules) {
 			s := m.schedules[m.schedCursor]
-			m.confirmText = fmt.Sprintf("Run maintenance now for %q? %s [Y/n]",
+			m.confirmText = fmt.Sprintf("Run maintenance now for %q? %s [y/N]",
 				s.Name, describeScheduleImpact(s))
 			m.confirmCmd = m.runScheduleNowCmd(s)
 		}
@@ -847,7 +577,7 @@ func (m MaintenanceModel) handleConfigureTab(key string, msg tea.KeyMsg) (Mainte
 				TaskFlags: string(taskFlagsJSON),
 				HAAware:   m.haAware,
 			})
-			m.confirmText = fmt.Sprintf("Run maintenance now for %q? %s [Y/n]", name, impact)
+			m.confirmText = fmt.Sprintf("Run maintenance now for %q? %s [y/N]", name, impact)
 			m.confirmCmd = m.saveScheduleCmd(true)
 		case "s":
 			// Save schedule only (don't run now)
@@ -877,7 +607,7 @@ func (m MaintenanceModel) runScheduleNowCmd(s db.MaintenanceSchedule) tea.Cmd {
 	database := m.database
 	return func() tea.Msg {
 		if database == nil {
-			return maintRunDoneMsg{err: fmt.Errorf("no database")}
+			return maintRunDoneMsg{Err: fmt.Errorf("no database")}
 		}
 		var nodeOrder []string
 		_ = json.Unmarshal([]byte(s.NodeOrder), &nodeOrder)
@@ -893,7 +623,7 @@ func (m MaintenanceModel) runScheduleNowCmd(s db.MaintenanceSchedule) tea.Cmd {
 			HAAware:    s.HAAware,
 		})
 		if err != nil {
-			return maintRunDoneMsg{err: err}
+			return maintRunDoneMsg{Err: err}
 		}
 		return maintBeginExecMsg{runID: runID, nodeOrder: nodeOrder, taskFlags: tf, haAware: s.HAAware}
 	}
@@ -906,7 +636,7 @@ func (m MaintenanceModel) View() string {
 
 	b.WriteString(styleTitle.Render("  Cluster Maintenance") + "\n")
 	if m.haAware && len(m.clusterNodes) > 1 {
-		b.WriteString(lipgloss.NewStyle().Foreground(colorGreen).Render(
+		b.WriteString(styleRunning.Render(
 			fmt.Sprintf("  HA cluster: %d nodes", len(m.clusterNodes))) + "\n")
 	} else if len(m.nodes) > 0 {
 		b.WriteString(styleDim.Render(fmt.Sprintf("  %d standalone node(s)", len(m.nodes))) + "\n")
@@ -917,7 +647,7 @@ func (m MaintenanceModel) View() string {
 			m.spinner.View(), m.runID))
 	}
 	if m.runNotice != "" {
-		b.WriteString(lipgloss.NewStyle().Foreground(colorGreen).Render("  "+m.runNotice) + "\n")
+		b.WriteString(styleRunning.Render("  "+m.runNotice) + "\n")
 	}
 	if m.confirmText != "" {
 		b.WriteString(styleError.Render("  ⚠ "+m.confirmText) + "\n")
@@ -948,16 +678,7 @@ func (m MaintenanceModel) View() string {
 }
 
 func (m MaintenanceModel) renderTabBar() string {
-	var parts []string
-	for i, label := range maintTabLabels {
-		l := " " + label + " "
-		if maintTab(i) == m.tab {
-			parts = append(parts, styleTabActive.Render("▸"+l))
-		} else {
-			parts = append(parts, styleTabInactive.Render(" "+l))
-		}
-	}
-	return strings.Join(parts, styleDim.Render("│")) + styleDim.Render("  ←/→ switch")
+	return renderTabs(maintTabLabels, int(m.tab))
 }
 
 func (m MaintenanceModel) viewRuns(height int) string {
@@ -979,11 +700,11 @@ func (m MaintenanceModel) viewRuns(height int) string {
 		statusStyle := styleDim
 		switch r.Status {
 		case "running":
-			statusStyle = lipgloss.NewStyle().Foreground(colorYellow)
+			statusStyle = stylePaused
 		case "done":
-			statusStyle = lipgloss.NewStyle().Foreground(colorGreen)
+			statusStyle = styleRunning
 		case "failed", "cancelled":
-			statusStyle = lipgloss.NewStyle().Foreground(colorRed)
+			statusStyle = styleStopped
 		}
 
 		startedStr := "—"
@@ -1014,13 +735,13 @@ func (m MaintenanceModel) viewRuns(height int) string {
 			switch s.Status {
 			case "running":
 				dot = "◉"
-				style = lipgloss.NewStyle().Foreground(colorYellow)
+				style = stylePaused
 			case "done":
 				dot = "✓"
-				style = lipgloss.NewStyle().Foreground(colorGreen)
+				style = styleRunning
 			case "failed":
 				dot = "✗"
-				style = lipgloss.NewStyle().Foreground(colorRed)
+				style = styleStopped
 			case "skipped":
 				dot = "–"
 				style = styleDim
@@ -1064,7 +785,7 @@ func (m MaintenanceModel) viewSchedules(height int) string {
 
 		enabledStyle := styleDim
 		if !s.Enabled {
-			enabledStyle = lipgloss.NewStyle().Foreground(colorRed)
+			enabledStyle = styleStopped
 		}
 
 		row := fmt.Sprintf("  %-4d %-28s %-10s %-18s  %s\n",
@@ -1115,7 +836,7 @@ func (m MaintenanceModel) viewConfigure(height int) string {
 			style := styleDim
 			if f.value {
 				check = "[✓]"
-				style = lipgloss.NewStyle().Foreground(colorGreen)
+				style = styleRunning
 			}
 			b.WriteString(style.Render(fmt.Sprintf("  %s  %s  %s\n", check, f.key, f.label)))
 		}
@@ -1134,11 +855,11 @@ func (m MaintenanceModel) viewConfigure(height int) string {
 				for _, cn := range m.clusterNodes {
 					if cn.Name == nodeName {
 						if cn.Level == "master" {
-							role = lipgloss.NewStyle().Foreground(colorYellow).Render(" [master]")
+							role = stylePaused.Render(" [master]")
 						} else if cn.Online == 1 {
 							role = styleDim.Render(" [member]")
 						} else {
-							role = lipgloss.NewStyle().Foreground(colorRed).Render(" [offline]")
+							role = styleStopped.Render(" [offline]")
 						}
 					}
 				}
@@ -1185,8 +906,7 @@ func (m MaintenanceModel) viewConfigure(height int) string {
 				b.WriteString(styleDim.Render(fmt.Sprintf("  ○  %-20s  proxmox_upgrade\n", nodeName)))
 			}
 			if m.taskFlags.Reboot {
-				b.WriteString(lipgloss.NewStyle().Foreground(colorYellow).
-					Render(fmt.Sprintf("  ○  %-20s  reboot\n", nodeName)))
+				b.WriteString(stylePaused.Render(fmt.Sprintf("  ○  %-20s  reboot\n", nodeName)))
 			}
 			if m.haAware {
 				b.WriteString(styleDim.Render(fmt.Sprintf("  ○  %-20s  unevacuate\n", nodeName)))
@@ -1247,9 +967,8 @@ func (m MaintenanceModel) viewConfigure(height int) string {
 			b.WriteString(fmt.Sprintf("  Repeat:     %s\n", r))
 		}
 
-		b.WriteString(lipgloss.NewStyle().Foreground(colorYellow).Bold(true).
-			Render("\n  ⚠ This will run package updates and may reboot cluster nodes.\n"))
-		b.WriteString(styleDim.Render("  enter/y = save & run · s = save schedule only · esc = back\n"))
+		b.WriteString(stylePausedBold.Render("\n  ⚠ This will run package updates and may reboot cluster nodes.\n"))
+		b.WriteString(styleDim.Render("  enter/y = continue · s = save schedule only · esc = back\n"))
 	}
 
 	_ = height
@@ -1258,7 +977,7 @@ func (m MaintenanceModel) viewConfigure(height int) string {
 
 func (m MaintenanceModel) helpStr() string {
 	if m.confirmText != "" {
-		return "  y/enter confirm · n/esc cancel"
+		return "  y confirm · n/esc cancel"
 	}
 	switch m.tab {
 	case maintTabRuns:
@@ -1276,7 +995,7 @@ func (m MaintenanceModel) helpStr() string {
 		case maintWizardDryRun:
 			return "  enter/y proceed · esc back"
 		case maintWizardConfirm:
-			return "  enter/y run now · s save schedule only · esc back"
+			return "  enter/y continue · s save schedule only · esc back"
 		}
 	}
 	return "  ←/→ tab · b back"
@@ -1347,4 +1066,10 @@ func maintenanceDefaultOrder(nodes []api.Node, cluster []api.ClusterNode) []stri
 		}
 	}
 	return append(members, masters...)
+}
+
+// capturesKeys: the whole configure tab is a modal multi-step wizard; esc
+// walks back through the steps and out, so capturing all of it is safe.
+func (m MaintenanceModel) capturesKeys() bool {
+	return m.tab == maintTabConfigure || m.confirmText != ""
 }

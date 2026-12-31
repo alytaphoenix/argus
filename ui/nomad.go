@@ -70,8 +70,7 @@ type NomadModel struct {
 }
 
 func NewNomadModel(client *api.NomadClient, database *db.DB) NomadModel {
-	s := spinner.New()
-	s.Spinner = spinner.Dot
+	s := newSpinner()
 	m := NomadModel{client: client, database: database, loading: true, spinner: s}
 	if database != nil {
 		m.events, _ = database.RecentNomadEvents(50)
@@ -140,6 +139,18 @@ func (m NomadModel) doStop() tea.Cmd {
 }
 
 func (m NomadModel) Update(msg tea.Msg) (NomadModel, tea.Cmd) {
+	if m.client == nil {
+		// Not configured: only allow back/quit navigation, ignore actions.
+		if key, ok := msg.(tea.KeyMsg); ok {
+			switch key.String() {
+			case "b", "esc":
+				return m, func() tea.Msg { return backMsg{} }
+			case "q":
+				return m, tea.Quit
+			}
+		}
+		return m, nil
+	}
 	switch msg := msg.(type) {
 	case nomadJobsLoadedMsg:
 		m.jobs = msg.jobs
@@ -178,7 +189,7 @@ func (m NomadModel) Update(msg tea.Msg) (NomadModel, tea.Cmd) {
 	case tea.KeyMsg:
 		if m.confirm {
 			switch msg.String() {
-			case "y", "Y", "enter":
+			case "y", "Y":
 				m.acting = true
 				m.confirm = false
 				return m, m.doStop()
@@ -226,9 +237,12 @@ func (m NomadModel) Update(msg tea.Msg) (NomadModel, tea.Cmd) {
 func (m NomadModel) View() string {
 	var sb strings.Builder
 
-	sb.WriteString(styleTitle.Render("⚡ argus") +
-		styleDim.Render(" › ") +
-		styleBold.Render("nomad jobs") + "\n\n")
+	sb.WriteString(renderHeader("nomad jobs") + "\n\n")
+
+	if m.client == nil {
+		sb.WriteString(renderNotConfigured("Nomad", "set [nomad] url + token via argus config"))
+		return sb.String()
+	}
 
 	if m.loading {
 		sb.WriteString("  " + m.spinner.View() + " loading jobs...\n")
@@ -249,7 +263,7 @@ func (m NomadModel) View() string {
 
 	header := fmt.Sprintf("  %-32s %-9s  %-9s  %7s  %6s  %5s",
 		"JOB", "TYPE", "STATUS", "RUNNING", "FAILED", "LOST")
-	sb.WriteString(styleDim.Render(header) + "\n")
+	sb.WriteString(styleSubtle.Render(header) + "\n")
 	sb.WriteString(styleDim.Render("  "+strings.Repeat("─", max(m.width-4, 72))) + "\n")
 
 	for i, j := range m.jobs {
@@ -274,17 +288,13 @@ func (m NomadModel) View() string {
 			lostStr,
 		)
 
-		if i == m.cursor {
-			sb.WriteString(styleSelected.Render(line) + "\n")
-		} else {
-			sb.WriteString(line + "\n")
-		}
+		writeRow(&sb, line, i == m.cursor)
 	}
 
 	sb.WriteString("\n")
 
 	if m.confirm && m.cursor < len(m.jobs) {
-		sb.WriteString(styleError.Render(fmt.Sprintf("  Stop %q? [Y/n]", m.jobs[m.cursor].ID)) + "\n")
+		sb.WriteString(styleError.Render(fmt.Sprintf("  Stop %q? [y/N]", m.jobs[m.cursor].ID)) + "\n")
 	} else if m.acting {
 		sb.WriteString("  " + m.spinner.View() + " stopping job...\n")
 	} else if m.notice != "" {
@@ -296,3 +306,5 @@ func (m NomadModel) View() string {
 	sb.WriteString("\n  " + nomadHelpStr() + "\n")
 	return sb.String()
 }
+
+func (m NomadModel) capturesKeys() bool { return m.confirm }

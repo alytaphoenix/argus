@@ -10,7 +10,6 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"github.com/alytaphoenix/argus/api"
 	"github.com/alytaphoenix/argus/db"
@@ -78,8 +77,7 @@ type RunbooksModel struct {
 }
 
 func NewRunbooksModel(database *db.DB, saltClient *api.SaltClient) RunbooksModel {
-	sp := spinner.New()
-	sp.Spinner = spinner.Dot
+	sp := newSpinner()
 
 	nameTI := textinput.New()
 	nameTI.Placeholder = "runbook name"
@@ -151,7 +149,7 @@ func (m RunbooksModel) handleKey(msg tea.KeyMsg) (RunbooksModel, tea.Cmd) {
 	// Confirmation dialog (run / delete) takes priority over everything else.
 	if m.confirm != rbConfirmNone {
 		switch key {
-		case "y", "Y", "enter":
+		case "y", "Y":
 			action := m.confirm
 			m.confirm = rbConfirmNone
 			if m.cursor >= len(m.runbooks) {
@@ -442,9 +440,9 @@ func (m RunbooksModel) View() string {
 		switch m.confirm {
 		case rbConfirmRun:
 			steps := parseRunbookSteps(rb.StepsJSON)
-			sb.WriteString("\n" + styleError.Render(fmt.Sprintf("  Run %q (%d step(s))? [Y/n]", rb.Name, len(steps))))
+			sb.WriteString("\n" + styleError.Render(fmt.Sprintf("  Run %q (%d step(s))? [y/N]", rb.Name, len(steps))))
 		case rbConfirmDelete:
-			sb.WriteString("\n" + styleError.Render(fmt.Sprintf("  Delete %q? [Y/n]", rb.Name)))
+			sb.WriteString("\n" + styleError.Render(fmt.Sprintf("  Delete %q? [y/N]", rb.Name)))
 		}
 	} else if m.err != nil {
 		sb.WriteString("\n" + styleError.Render("  ✗ "+m.err.Error()))
@@ -501,11 +499,7 @@ func (m RunbooksModel) viewList() string {
 	sb.WriteString(styleDim.Render("  "+strings.Repeat("─", max(m.width-4, 60))) + "\n")
 	for i, rb := range m.runbooks {
 		line := fmt.Sprintf("  %-4d %-30s %s", rb.ID, truncate(rb.Name, 30), truncate(rb.Description, 50))
-		if i == m.cursor {
-			sb.WriteString(styleSelected.Render(line) + "\n")
-		} else {
-			sb.WriteString(line + "\n")
-		}
+		writeRow(&sb, line, i == m.cursor)
 	}
 	return sb.String()
 }
@@ -527,11 +521,11 @@ func (m RunbooksModel) viewRuns() string {
 		statusStyle := styleDim
 		switch r.Status {
 		case "running":
-			statusStyle = lipgloss.NewStyle().Foreground(colorYellow)
+			statusStyle = stylePaused
 		case "done":
-			statusStyle = lipgloss.NewStyle().Foreground(colorGreen)
+			statusStyle = styleRunning
 		case "failed":
-			statusStyle = lipgloss.NewStyle().Foreground(colorRed)
+			statusStyle = styleStopped
 		}
 		line := fmt.Sprintf("  %-4d %-10s  %s", r.ID, statusStyle.Render(r.Status), r.CreatedAt.Format("2006-01-02 15:04"))
 		if i == m.runCursor {
@@ -581,10 +575,14 @@ func (m RunbooksModel) helpStr() string {
 		return "  tab advance · enter save · esc cancel"
 	}
 	if m.confirm != rbConfirmNone {
-		return "  y/enter confirm · n/esc cancel"
+		return "  y confirm · n/esc cancel"
 	}
 	if m.viewingDetail {
 		return "  r run · b/esc back"
 	}
 	return "  ↑/↓ navigate · enter view · n new · e edit · d delete · r run · ←/→ tab · b back"
+}
+
+func (m RunbooksModel) capturesKeys() bool {
+	return m.editing || m.confirm != rbConfirmNone
 }

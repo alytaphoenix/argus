@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -185,6 +186,47 @@ func (c *Client) GuestPrimaryIP(ctx context.Context, node, guestType string, vmi
 				if iface.Name != "lo" && iface.Inet != "" {
 					return strings.SplitN(iface.Inet, "/", 2)[0]
 				}
+			}
+		}
+	}
+	return ""
+}
+
+// GuestConfigIP returns the static IPv4 address from the guest's config
+// (cloud-init ipconfigN for qemu, netN for lxc) — the fallback for guests
+// where the qemu agent did not answer GuestPrimaryIP. Returns "" when the
+// guest uses DHCP, has no network config, or the config cannot be read.
+func (c *Client) GuestConfigIP(ctx context.Context, node, guestType string, vmid int) string {
+	// c.get strips the {"data": ...} envelope, so the target is the
+	// config map itself.
+	var config map[string]interface{}
+	path := fmt.Sprintf("/nodes/%s/%s/%d/config", node, guestType, vmid)
+	if err := c.get(ctx, path, &config); err != nil {
+		return ""
+	}
+	prefix := "ipconfig"
+	if guestType == "lxc" {
+		prefix = "net"
+	}
+	for i := 0; i < 8; i++ {
+		raw, ok := config[fmt.Sprintf("%s%d", prefix, i)].(string)
+		if !ok || raw == "" {
+			continue
+		}
+		for _, part := range strings.Split(raw, ",") {
+			part = strings.TrimSpace(part)
+			if !strings.HasPrefix(part, "ip=") {
+				continue
+			}
+			ip := strings.TrimPrefix(part, "ip=")
+			if ip == "" || strings.HasPrefix(ip, "dhcp") {
+				break // this NIC uses DHCP; another ipconfigN may be static
+			}
+			if j := strings.Index(ip, "/"); j >= 0 {
+				ip = ip[:j]
+			}
+			if net.ParseIP(ip) != nil {
+				return ip
 			}
 		}
 	}

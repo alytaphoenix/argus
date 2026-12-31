@@ -224,6 +224,31 @@ func renderConfig(cfg *Config) string {
 		writeStr(&b, "signal_phone", cfg.Hermes.SignalPhone)
 	}
 
+	// ── Tunnel ──────────────────────────────────────────────────────────────────
+	if cfg.Tunnel.TunnelID != "" {
+		fmt.Fprint(&b, "\n[tunnel]\n")
+		writeStr(&b, "tunnel_id", cfg.Tunnel.TunnelID)
+		writeStr(&b, "node", cfg.Tunnel.Node)
+		writeStr(&b, "credentials_file", cfg.Tunnel.CredentialsFile)
+		writeStr(&b, "config_path", cfg.Tunnel.ConfigPath)
+		writeStr(&b, "domain", cfg.Tunnel.Domain)
+	}
+
+	// ── SSO ─────────────────────────────────────────────────────────────────────
+	if cfg.SSO.URL != "" {
+		fmt.Fprint(&b, "\n[sso]\n")
+		writeStr(&b, "url", cfg.SSO.URL)
+		writeStr(&b, "portal", cfg.SSO.Portal)
+		writeStr(&b, "domain", cfg.SSO.Domain)
+	}
+
+	// ── Homepage ────────────────────────────────────────────────────────────────
+	if cfg.Homepage.Listen != "" {
+		fmt.Fprint(&b, "\n[homepage]\n")
+		writeStr(&b, "listen", cfg.Homepage.Listen)
+		writeStr(&b, "title", cfg.Homepage.Title)
+	}
+
 	// ── Claude ──────────────────────────────────────────────────────────────────
 	if cfg.Claude.Model != "" {
 		fmt.Fprint(&b, "\n[claude]\n")

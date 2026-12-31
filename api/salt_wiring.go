@@ -1,5 +1,11 @@
 package api
 
+// WiringFileMarker prefixes the first line of every dynamic Traefik config
+// file the wiring state generates. traefik-cleanup only removes files
+// carrying this marker, so hand-written routes (auth.yml, homepage.yml,
+// dns.yml, ...) are never deleted by a wiring apply.
+const WiringFileMarker = "# argus-managed"
+
 // WiringStateTemplate is the Salt/Jinja state pushed to the master by argus.
 // Deploy target: /srv/salt/services/wiring.sls.
 //
@@ -28,6 +34,7 @@ const WiringStateTemplate = `# services.wiring — managed by argus
 {% set traefik_static   = pillar.get('traefik_static_path', '/etc/traefik/traefik.yml') %}
 {% set static_config    = pillar.get('traefik_static_config', '') %}
 {% set cert_resolver    = pillar.get('stepca_cert_resolver', '') %}
+{% set sso_verify       = pillar.get('sso_verify_url', '') %}
 
 traefik-dirs:
   file.directory:
@@ -51,6 +58,28 @@ traefik-restart:
   cmd.wait:
     - name: docker restart traefik
     - onlyif: docker ps --filter name=traefik --filter status=running -q | grep -q .
+
+{% if sso_verify %}
+# Forward-auth middleware for SSO-protected services. Routers reference it
+# as sso-auth@file (cross-file reference within the file provider).
+sso-middleware:
+  file.managed:
+    - name: {{ traefik_dir }}/sso-auth.yml
+    - makedirs: True
+    - contents: |
+        # argus-managed: SSO forward-auth middleware — do not edit
+        http:
+          middlewares:
+            sso-auth:
+              forwardAuth:
+                address: "{{ sso_verify }}"
+                trustForwardHeader: true
+                authResponseHeaders:
+                  - Remote-User
+                  - Remote-Groups
+                  - Remote-Name
+                  - Remote-Email
+{% endif %}
 
 {% for name, svc in pillar.get('services', {}).items() %}
 {% set fqdn       = svc.get('fqdn', name) %}
@@ -89,12 +118,17 @@ traefik-restart:
     - require:
       - file: traefik-dirs
     - contents: |
+        # argus-managed: service route — regenerated from the registry; do not edit
         http:
           routers:
             {{ name }}:
               rule: "Host(` + "`" + `{{ fqdn }}` + "`" + `)"
               entryPoints:
                 - websecure
+{% if svc.get('sso', false) and sso_verify %}
+              middlewares:
+                - sso-auth@file
+{% endif %}
               service: {{ name }}
 {% if svc.get('cert', false) and cert_resolver %}
               tls:
@@ -112,15 +146,21 @@ traefik-restart:
 {% endfor %}
 
 # Remove dynamic files for services that were deleted from the registry.
+# Only files carrying the argus-managed marker are removed, so hand-written
+# routes are never touched. The SSO middleware file is kept while SSO is
+# configured (it is not a service slug).
 traefik-cleanup:
   cmd.run:
     - name: |
         set -e
-        keep="{{ pillar.get('services', {}).keys() | join(' ') }}"
+        keep="{{ pillar.get('services', {}).keys() | join(' ') }}{% if sso_verify %} sso-auth{% endif %}"
         for f in {{ traefik_dir }}/*.yml; do
           [ -e "$f" ] || continue
           b=$(basename "$f" .yml)
-          case " $keep " in *" $b "*) ;; *) rm -f "$f" ;; esac
+          case " $keep " in *" $b "*) continue ;; esac
+          if grep -q '^# argus-managed' "$f"; then
+            rm -f "$f"
+          fi
         done
     - require:
       - file: traefik-dirs
